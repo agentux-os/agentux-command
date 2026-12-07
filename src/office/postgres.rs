@@ -19,6 +19,17 @@ use super::{
 };
 use crate::now_rfc3339;
 
+/// A run's typed activity, page by page from a cursor: the query behind
+/// `GET /v1/organizations/<org>/runs/<run>/activity`. The event type is in
+/// the text, not a parameter, so that the predicate matches the partial
+/// index `office_events_activity_run_idx` (migration 012) whatever plan
+/// PostgreSQL chooses: a generic plan of the general replay query cannot use
+/// that index and filters the organization's whole log instead.
+pub const RUN_ACTIVITY_SQL: &str = "SELECT ingest_id, payload FROM office_events
+     WHERE organization_id = $1 AND payload->>'eventType' = 'execution.activity'
+       AND payload->>'runId' = $2 AND ingest_id > $3
+     ORDER BY ingest_id LIMIT $4";
+
 fn storage(what: &str) -> impl Fn(tokio_postgres::Error) -> Error + '_ {
     move |e| Error::Storage(format!("{what}: {e}"))
 }
@@ -599,27 +610,46 @@ impl OfficeRepository for PostgresStore {
 
     async fn events(&self, organization_id: &str, replay: &Replay) -> Result<Vec<Logged>, Error> {
         let client = self.pool.get().await?;
-        let rows = client
-            .query(
-                "SELECT ingest_id, payload FROM office_events
+        let run_activity = match (
+            &replay.run_id,
+            replay.event_type.as_deref(),
+            replay.since,
+            replay.until,
+        ) {
+            (Some(run_id), Some("execution.activity"), None, None) => Some(run_id),
+            _ => None,
+        };
+        let rows = if let Some(run_id) = run_activity {
+            client
+                .query(
+                    RUN_ACTIVITY_SQL,
+                    &[&organization_id, run_id, &replay.after, &replay.limit],
+                )
+                .await
+                .map_err(storage("replay run activity"))?
+        } else {
+            client
+                .query(
+                    "SELECT ingest_id, payload FROM office_events
                  WHERE organization_id = $1 AND ingest_id > $2
                    AND ($3::timestamptz IS NULL OR received_at >= $3)
                    AND ($4::timestamptz IS NULL OR received_at < $4)
                    AND ($6::text IS NULL OR payload->>'runId' = $6)
                    AND ($7::text IS NULL OR payload->>'eventType' = $7)
                  ORDER BY ingest_id LIMIT $5",
-                &[
-                    &organization_id,
-                    &replay.after,
-                    &replay.since,
-                    &replay.until,
-                    &replay.limit,
-                    &replay.run_id,
-                    &replay.event_type,
-                ],
-            )
-            .await
-            .map_err(storage("replay office events"))?;
+                    &[
+                        &organization_id,
+                        &replay.after,
+                        &replay.since,
+                        &replay.until,
+                        &replay.limit,
+                        &replay.run_id,
+                        &replay.event_type,
+                    ],
+                )
+                .await
+                .map_err(storage("replay office events"))?
+        };
         Ok(rows
             .iter()
             .map(|row| Logged {
