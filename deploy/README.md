@@ -43,7 +43,8 @@ For interactive web access, configure the canonical HTTPS
 `AGENTUX_COMMAND_PUBLIC_URL`, OIDC issuer, client, and role map in
 `command.env.example`. The published image includes the version-pinned Office
 and Console bundles and serves them at `/office/` and `/console/` on the same
-origin. Console 0.1.2 is pinned with its SHA-256 in the Command `Containerfile`.
+origin. Office 0.1.1 and Console 0.1.3 are pinned with their SHA-256 in the Command
+`Containerfile`.
 Each browser session is attributed to the signed-in operator and checked
 against that operator's organization capabilities; do not share a service
 token with web visitors.

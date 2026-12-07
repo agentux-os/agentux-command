@@ -307,8 +307,10 @@ DELETE /v1/organizations/<org>/schedules/<schedule>  node.command        (soft d
   records each intended firing with a stable run ID, and the worker claims due
   schedules using row locks so restarts and replicas do not create a second
   run for one occurrence. Scheduled runs still pass through node policy and
-  human approval gates. The Office and Command Console schedule screens are
-  tracked separately in [agentux-apps #23](https://github.com/agentux-os/agentux-apps/issues/23).
+  human approval gates. Operators manage schedules in Office
+  (`/office/schedules.html`) and in the Command console's Schedules view
+  ([agentux-apps #23](https://github.com/agentux-os/agentux-apps/issues/23)),
+  both on this API.
 
 ## Events
 
@@ -402,8 +404,9 @@ assert lines[-1]["digest"] == prev
 
 **AgentUX Office is served at `/office/`** when `AGENTUX_COMMAND_OFFICE_DIR`
 points at its versioned bundle (the image pins it by version and checksum).
-The published image also pins [Console 0.1.2](https://github.com/agentux-os/agentux-apps/releases/tag/console-v0.1.2)
-and serves it at `/console/` via `AGENTUX_COMMAND_CONSOLE_DIR`. Both pages share
+The published image pins [Office 0.1.1](https://github.com/agentux-os/agentux-apps/releases/tag/office-v0.1.1)
+and [Console 0.1.3](https://github.com/agentux-os/agentux-apps/releases/tag/console-v0.1.3),
+and serves the console at `/console/` via `AGENTUX_COMMAND_CONSOLE_DIR`. Both share
 Command's origin and OIDC session. Their browser requests use the operator's
 `HttpOnly` session cookie; each API route checks that operator's organization
 capabilities. No shared service token is placed in browser configuration or

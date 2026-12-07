@@ -59,7 +59,7 @@ jobs:
           podman run --rm --entrypoint curl "$IMAGE:build-${{ matrix.arch }}" --version > /dev/null
           # AgentUX Office and the authenticated Command console are in the image.
           podman run --rm --entrypoint sh "$IMAGE:build-${{ matrix.arch }}" -c \
-            'test -f "$AGENTUX_COMMAND_OFFICE_DIR/index.html" && test -f "$AGENTUX_COMMAND_OFFICE_DIR/editor.html" && cat "$AGENTUX_COMMAND_OFFICE_DIR/VERSION" && test -f "$AGENTUX_COMMAND_CONSOLE_DIR/index.html" && grep -qxF 0.1.2 "$AGENTUX_COMMAND_CONSOLE_DIR/VERSION"'
+            'test -f "$AGENTUX_COMMAND_OFFICE_DIR/index.html" && test -f "$AGENTUX_COMMAND_OFFICE_DIR/editor.html" && test -f "$AGENTUX_COMMAND_OFFICE_DIR/schedules.html" && grep -qxF 0.1.1 "$AGENTUX_COMMAND_OFFICE_DIR/VERSION" && test -f "$AGENTUX_COMMAND_CONSOLE_DIR/index.html" && test -f "$AGENTUX_COMMAND_CONSOLE_DIR/schedules.js" && grep -qxF 0.1.3 "$AGENTUX_COMMAND_CONSOLE_DIR/VERSION"'
 
       - name: Push by architecture
         if: github.event_name != 'pull_request'
