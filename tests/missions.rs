@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agentux_command::definitions::{self, Actor, Store as _};
-use agentux_command::missions::{self, Control, Engine, Input, NodeError, Nodes};
+use agentux_command::missions::{
+    self, Control, Engine, Input, NodeError, Nodes, Placement, Requirements,
+};
 use agentux_command::office::{self, OfficeRepository};
 use agentux_command::server::Handler;
 use async_trait::async_trait;
@@ -48,6 +50,10 @@ struct Scripted {
     online: Mutex<bool>,
     foreign: Mutex<bool>,
     pick_calls: Mutex<usize>,
+    /// Why node-1 does not meet a run's requirements, when it does not.
+    unmet: Mutex<Option<String>>,
+    /// The requirements placement was asked for.
+    requirements: Mutex<Vec<Requirements>>,
     /// The node's policy holds run.start for someone there.
     hold: Mutex<bool>,
     refuse: Mutex<Option<String>>,
@@ -82,9 +88,29 @@ impl Nodes for Scripted {
         !*self.foreign.lock().unwrap() && organization_id == "acme" && node_id == "node-1"
     }
 
-    fn pick(&self, _: &str) -> Option<String> {
+    fn place(&self, _: &str, requirements: &Requirements) -> Result<Placement, String> {
         *self.pick_calls.lock().unwrap() += 1;
-        self.online.lock().unwrap().then(|| "node-1".to_string())
+        self.requirements.lock().unwrap().push(requirements.clone());
+        if !*self.online.lock().unwrap() {
+            return Err("no node of the organization is connected".into());
+        }
+        if let Some(why) = self.unmet.lock().unwrap().clone() {
+            return Err(format!(
+                "no connected node of the organization can take the run: node-1 {why}"
+            ));
+        }
+        Ok(Placement {
+            node_id: "node-1".into(),
+            reason: "least busy eligible node".into(),
+        })
+    }
+
+    fn suits(&self, _: &str, _: &str, requirements: &Requirements) -> Result<(), String> {
+        self.requirements.lock().unwrap().push(requirements.clone());
+        match self.unmet.lock().unwrap().clone() {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
     }
 
     async fn command(
@@ -132,9 +158,13 @@ struct World {
 }
 
 async fn world() -> World {
+    world_of(definition("acme")).await
+}
+
+async fn world_of(document: Value) -> World {
     let defs = Arc::new(definitions::Memory::default());
     let ana = Actor::of("oidc:ana");
-    defs.draft("acme", definition("acme"), &ana, Utc::now())
+    defs.draft("acme", document, &ana, Utc::now())
         .await
         .unwrap();
     defs.publish("acme", 1, &ana, Utc::now()).await.unwrap();
@@ -874,4 +904,82 @@ async fn a_step_the_node_holds_waits_for_someone_there() {
             .unwrap()
             .is_none()
     );
+}
+
+/// The mission requires the codex agent CLI on its node.
+fn requiring_codex() -> Value {
+    let mut document = definition("acme");
+    document["missions"][0]["node_requirements"] = json!({"harnesses": ["codex"]});
+    document
+}
+
+#[tokio::test]
+async fn a_run_waits_with_a_reason_until_a_node_meets_the_mission_requirements() {
+    let w = world_of(requiring_codex()).await;
+    let node = Scripted::online();
+    *node.unmet.lock().unwrap() = Some("does not report harness codex".into());
+    let run = w
+        .engine
+        .start("acme", input(), &ana(), &node)
+        .await
+        .unwrap();
+    assert_eq!(run.status, "waiting");
+    assert_eq!(
+        run.error,
+        "no connected node of the organization can take the run: node-1 does not report harness codex"
+    );
+    assert!(
+        node.sent("run.start").is_empty(),
+        "never sent to an unsuitable node"
+    );
+    assert_eq!(
+        node.requirements.lock().unwrap()[0],
+        Requirements {
+            harnesses: vec!["codex".into()]
+        }
+    );
+
+    // Once the node reports codex, the retry dispatches and records why.
+    *node.unmet.lock().unwrap() = None;
+    let mut waiting = w.runs.get("acme", &run.run_id).await.unwrap();
+    waiting.run_at = Some(Utc::now());
+    let run = w.engine.advance(waiting, &node).await.unwrap();
+    assert_eq!(run.status, "running");
+    assert_eq!(run.steps["implement"].node_id, "node-1");
+    assert_eq!(run.steps["implement"].placement, "least busy eligible node");
+    assert_eq!(node.sent("run.start").len(), 1);
+}
+
+#[tokio::test]
+async fn an_explicit_node_that_misses_the_requirements_is_waited_for_not_replaced() {
+    let w = world_of(requiring_codex()).await;
+    let node = Scripted::online();
+    *node.unmet.lock().unwrap() = Some("is signed out of harness codex".into());
+    let selected = Input {
+        node_id: "node-1".into(),
+        ..input()
+    };
+    let run = w
+        .engine
+        .start("acme", selected, &ana(), &node)
+        .await
+        .unwrap();
+    assert_eq!(run.status, "waiting");
+    assert_eq!(
+        run.error,
+        "the selected node is signed out of harness codex"
+    );
+    assert_eq!(
+        *node.pick_calls.lock().unwrap(),
+        0,
+        "no other node is chosen"
+    );
+    assert!(node.sent("run.start").is_empty());
+
+    *node.unmet.lock().unwrap() = None;
+    let mut waiting = w.runs.get("acme", &run.run_id).await.unwrap();
+    waiting.run_at = Some(Utc::now());
+    let run = w.engine.advance(waiting, &node).await.unwrap();
+    assert_eq!(run.status, "running");
+    assert_eq!(run.steps["implement"].placement, "selected by the operator");
 }

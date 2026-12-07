@@ -55,7 +55,89 @@ pub struct Node {
     pub presence: String,
 }
 
+/// Chooses among an organization's online, connected nodes the one to run
+/// work needing `harnesses`: the least busy node that meets them, the node
+/// id breaking ties. Returns its id and the reason, or a stable explanation
+/// of why none can.
+pub fn place(mut connected: Vec<Node>, harnesses: &[String]) -> Result<(String, String), String> {
+    if connected.is_empty() {
+        return Err("no node of the organization is connected".into());
+    }
+    connected.sort_by(|a, b| {
+        a.active_runs()
+            .cmp(&b.active_runs())
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut refusals = Vec::new();
+    let mut eligible = Vec::new();
+    for node in &connected {
+        match node.unmet(harnesses) {
+            None => eligible.push(node),
+            Some(why) => refusals.push(format!("{} {why}", node.id)),
+        }
+    }
+    let Some(chosen) = eligible.first() else {
+        refusals.sort();
+        return Err(format!(
+            "no connected node of the organization can take the run: {}",
+            refusals.join("; ")
+        ));
+    };
+    let needs = if harnesses.is_empty() {
+        String::new()
+    } else {
+        format!(", has {}", harnesses.join(", "))
+    };
+    Ok((
+        chosen.id.clone(),
+        format!(
+            "least busy eligible node ({} active runs{needs}); {} of {} connected nodes eligible",
+            chosen.active_runs(),
+            eligible.len(),
+            connected.len()
+        ),
+    ))
+}
+
 impl Node {
+    /// Runs the node last reported as active (`capacity.activeRuns` in its
+    /// heartbeat); 0 when it has not said.
+    pub fn active_runs(&self) -> i64 {
+        self.capacity
+            .as_ref()
+            .and_then(|capacity| capacity["activeRuns"].as_i64())
+            .unwrap_or(0)
+    }
+
+    /// Why the node cannot take a run needing `harnesses`, from what it last
+    /// reported over AUXP: its heartbeat status (`draining` and `error` take
+    /// no new work) and its `harness.status` inventory (each harness
+    /// installed, and not signed out). `None` when it can.
+    pub fn unmet(&self, harnesses: &[String]) -> Option<String> {
+        match self.status.as_str() {
+            "draining" => return Some("is draining".into()),
+            "error" => return Some("reports an error".into()),
+            _ => {}
+        }
+        for id in harnesses {
+            let reported = self
+                .harnesses
+                .as_ref()
+                .and_then(Value::as_array)
+                .and_then(|list| list.iter().find(|h| h["id"].as_str() == Some(id)));
+            let Some(harness) = reported else {
+                return Some(format!("does not report harness {id}"));
+            };
+            if harness["installed"].as_bool() != Some(true) {
+                return Some(format!("does not have harness {id} installed"));
+            }
+            if harness["signedIn"].as_bool() == Some(false) {
+                return Some(format!("is signed out of harness {id}"));
+            }
+        }
+        None
+    }
+
     /// Online, degraded or offline at `now`, from when it was last heard.
     pub fn presence_at(&self, now: DateTime<Utc>) -> &'static str {
         let Ok(seen) = DateTime::parse_from_rfc3339(&self.last_seen_at) else {
@@ -451,6 +533,98 @@ fn trim_runs(runs: &mut BTreeMap<String, Value>) {
 
 #[cfg(test)]
 mod tests {
+
+    fn candidate(id: &str, status: &str, active: i64, harnesses: Value) -> Node {
+        Node {
+            id: id.into(),
+            organization_id: "org-1".into(),
+            status: status.into(),
+            capacity: Some(serde_json::json!({"activeRuns": active, "waitingForHuman": 0})),
+            harnesses: Some(harnesses),
+            ..Node::default()
+        }
+    }
+
+    #[test]
+    fn a_node_meets_requirements_only_from_what_it_reported() {
+        let codex = |installed: bool, signed_in: Value| serde_json::json!([{"id": "codex", "installed": installed, "signedIn": signed_in}]);
+        let needs = ["codex".to_string()];
+        let ready = candidate("n", "ready", 0, codex(true, serde_json::json!(true)));
+        assert_eq!(ready.unmet(&needs), None);
+        // A harness that cannot tell whether it is signed in is not refused.
+        let unknown = candidate("n", "ready", 0, codex(true, Value::Null));
+        assert_eq!(unknown.unmet(&needs), None);
+        let cases = [
+            (
+                candidate("n", "draining", 0, codex(true, serde_json::json!(true))),
+                "is draining",
+            ),
+            (
+                candidate("n", "error", 0, codex(true, serde_json::json!(true))),
+                "reports an error",
+            ),
+            (
+                candidate("n", "ready", 0, codex(false, serde_json::json!(true))),
+                "does not have harness codex installed",
+            ),
+            (
+                candidate("n", "ready", 0, codex(true, serde_json::json!(false))),
+                "is signed out of harness codex",
+            ),
+            (
+                candidate("n", "ready", 0, serde_json::json!([])),
+                "does not report harness codex",
+            ),
+        ];
+        for (node, why) in cases {
+            assert_eq!(node.unmet(&needs).as_deref(), Some(why));
+        }
+        let mut silent = ready.clone();
+        silent.harnesses = None;
+        assert_eq!(
+            silent.unmet(&needs).as_deref(),
+            Some("does not report harness codex")
+        );
+        // Without requirements only the operational state matters; a node
+        // that has said hello but no heartbeat yet ("online") is ready.
+        assert_eq!(silent.unmet(&[]), None);
+        let hello = candidate("n", "online", 0, serde_json::json!([]));
+        assert_eq!(hello.unmet(&[]), None);
+    }
+
+    #[test]
+    fn placement_takes_the_least_busy_eligible_node_and_explains_refusals() {
+        let codex = serde_json::json!([{"id": "codex", "installed": true, "signedIn": true}]);
+        let nodes = vec![
+            candidate("node-c", "ready", 0, serde_json::json!([])),
+            candidate("node-b", "ready", 2, codex.clone()),
+            candidate("node-a", "ready", 2, codex.clone()),
+            candidate("node-d", "draining", 0, codex.clone()),
+        ];
+        let needs = ["codex".to_string()];
+        let (chosen, reason) = place(nodes.clone(), &needs).unwrap();
+        assert_eq!(chosen, "node-a", "ties go to the lowest id");
+        assert_eq!(
+            reason,
+            "least busy eligible node (2 active runs, has codex); 2 of 4 connected nodes eligible"
+        );
+        // The order nodes are listed in does not change the choice.
+        let mut reversed = nodes.clone();
+        reversed.reverse();
+        assert_eq!(place(reversed, &needs).unwrap().0, "node-a");
+        // Without requirements the idle ready node wins.
+        assert_eq!(place(nodes.clone(), &[]).unwrap().0, "node-c");
+
+        let none = place(nodes[2..].to_vec(), &["claude".to_string()]).unwrap_err();
+        assert_eq!(
+            none,
+            "no connected node of the organization can take the run: node-a does not report harness claude; node-d is draining"
+        );
+        assert_eq!(
+            place(Vec::new(), &needs).unwrap_err(),
+            "no node of the organization is connected"
+        );
+    }
 
     #[test]
     fn a_checkpoint_replaces_the_cached_runs_of_its_own_node_only() {
