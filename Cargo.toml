@@ -34,11 +34,11 @@ url = "2"
 [dev-dependencies]
 # The real node side for tests/end_to_end.rs: agentux-core's gateway in
 # front of an agentuxd with scripted agents.
-agentux-gateway = { git = "https://github.com/agentux-os/agentux-core", rev = "2548db8598aba757da183ff3ceaebcdc55427b99" }
-agentux-fake-agent = { git = "https://github.com/agentux-os/agentux-core", rev = "2548db8598aba757da183ff3ceaebcdc55427b99" }
-agentux-harness = { git = "https://github.com/agentux-os/agentux-core", rev = "2548db8598aba757da183ff3ceaebcdc55427b99" }
-agentux-store = { git = "https://github.com/agentux-os/agentux-core", rev = "2548db8598aba757da183ff3ceaebcdc55427b99" }
-agentuxd = { git = "https://github.com/agentux-os/agentux-core", rev = "2548db8598aba757da183ff3ceaebcdc55427b99" }
+agentux-gateway = { git = "https://github.com/agentux-os/agentux-core", rev = "76a84767a8287a5470e48c8ab4ce8388b16812ba" }
+agentux-fake-agent = { git = "https://github.com/agentux-os/agentux-core", rev = "76a84767a8287a5470e48c8ab4ce8388b16812ba" }
+agentux-harness = { git = "https://github.com/agentux-os/agentux-core", rev = "76a84767a8287a5470e48c8ab4ce8388b16812ba" }
+agentux-store = { git = "https://github.com/agentux-os/agentux-core", rev = "76a84767a8287a5470e48c8ab4ce8388b16812ba" }
+agentuxd = { git = "https://github.com/agentux-os/agentux-core", rev = "76a84767a8287a5470e48c8ab4ce8388b16812ba" }
 tempfile = "3"
 # Contract tests against agentux-protocol's schemas (auxp::schemas).
 jsonschema = { version = "0.30", default-features = false }

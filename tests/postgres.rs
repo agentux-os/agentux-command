@@ -131,6 +131,72 @@ async fn typed_activity_replays_by_tenant_run_and_cursor_after_store_restart() {
 }
 
 #[tokio::test]
+async fn run_activity_replay_uses_the_partial_index_even_with_a_generic_plan() {
+    let Some((store, pool, _, _)) = store().await else {
+        return;
+    };
+    // A log where most events are not activity, over several runs.
+    for i in 1..=300_i64 {
+        let mut logged = event(&format!("plan-{i}"), "plan-org", i);
+        logged.run_id = format!("run-{}", i % 10);
+        if i % 3 == 0 {
+            logged.event_type = "execution.activity".into();
+            logged.data = Some(
+                json!({"activity": {"schemaVersion": "v1", "activityId": format!("a{i}"), "missionId": "m", "runId": logged.run_id, "agentId": "a", "roleId": "r", "type": "plan_created", "summary": "plan"}}),
+            );
+        }
+        store.apply_event(logged).await.unwrap();
+    }
+    let client = pool.get().await.unwrap();
+    client
+        .batch_execute("ANALYZE office_events; SET plan_cache_mode = force_generic_plan")
+        .await
+        .unwrap();
+    client
+        .batch_execute(&format!(
+            "PREPARE run_activity(text, text, bigint, bigint) AS {}",
+            office::RUN_ACTIVITY_SQL
+        ))
+        .await
+        .unwrap();
+    let plan: Vec<String> = client
+        .query(
+            "EXPLAIN (COSTS OFF) EXECUTE run_activity('plan-org', 'run-3', 0, 100)",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    let plan = plan.join("\n");
+    assert!(
+        plan.contains("_expr_ingest_id_idx"),
+        "a generic plan of the run activity query must use office_events_activity_run_idx:\n{plan}"
+    );
+
+    // And the store answers through it: only run-3's activity, in order.
+    let page = store
+        .events(
+            "plan-org",
+            &office::Replay {
+                run_id: Some("run-3".into()),
+                event_type: Some("execution.activity".into()),
+                limit: 100,
+                ..office::Replay::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.len(), 10);
+    assert!(page.windows(2).all(|w| w[0].cursor < w[1].cursor));
+    assert!(
+        page.iter()
+            .all(|l| l.event.event_type == "execution.activity" && l.event.run_id == "run-3")
+    );
+}
+
+#[tokio::test]
 async fn node_event_ledger_survives_restart_and_rejects_sequence_gaps_and_identity_reuse() {
     let Some((store, _, config, _)) = store().await else {
         return;

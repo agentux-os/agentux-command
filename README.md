@@ -432,6 +432,19 @@ current `nodePresence` and corresponding `freshness` (`fresh`, `degraded`,
 `stale`, or `unknown`). Activity is returned only when a node sends it; Command
 does not synthesize task, tool, delegation, or artifact events from run status.
 
+Activity is stored in the organization's event log, so it follows the same
+retention: kept indefinitely by default, archived and pruned with the rest of
+the log when event retention is on
+([Event retention](deploy/README.md#event-retention)). Each activity is
+bounded by the v1 schema, which Command validates before storing it (IDs up to
+128 characters, `summary` 2,000, at most 16 artifact references); the largest
+it admits is about 43 KB of JSON, about 1.3 KB stored, and a typical tool event
+is about 0.6 KB stored. A page holds at most 1,000 activities. Pages are read
+through the partial index `office_events_activity_run_idx`, whatever plan
+PostgreSQL chooses: measured on PostgreSQL 16 with 2,000,000 events over 50
+organizations (30% activity), a page took 0.1–0.4 ms for an ordinary run and
+for a run with 20,000 activities, early or late in its history.
+
 For reconnect replay, durable cursors, ACK rules, legacy behavior and expired
 cursor recovery limits, see [AUXP node event replay](docs/node-event-replay.md).
 
