@@ -66,6 +66,10 @@ const FILES: &[(&str, &str)] = &[
         "015_node_snapshot_checkpoints.sql",
         include_str!("../../migrations/015_node_snapshot_checkpoints.sql"),
     ),
+    (
+        "016_node_checkpoint_acknowledgements.sql",
+        include_str!("../../migrations/016_node_checkpoint_acknowledgements.sql"),
+    ),
 ];
 
 pub(crate) struct Migration {
@@ -157,7 +161,7 @@ mod tests {
     fn versions_are_ordered_and_start_at_one() {
         assert_eq!(
             migration_versions(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
         );
     }
 

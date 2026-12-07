@@ -25,6 +25,10 @@ pub struct Response {
     pub result: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<RpcError>,
+    /// The exact bytes of `result` as the node sent them, for answers whose
+    /// encoding is part of the contract (`node.snapshot` pages).
+    #[serde(skip)]
+    pub raw_result: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -183,11 +187,20 @@ impl Hub {
                 && let Some(id) = envelope.get("id")
             {
                 let Some(id) = id.as_str() else { continue };
+                #[derive(Deserialize)]
+                struct RawResult<'a> {
+                    #[serde(borrow, default)]
+                    result: Option<&'a serde_json::value::RawValue>,
+                }
                 let answer = Response {
                     result: envelope.get("result").cloned(),
                     error: envelope
                         .get("error")
                         .and_then(|e| serde_json::from_value(e.clone()).ok()),
+                    raw_result: serde_json::from_slice::<RawResult>(&data)
+                        .ok()
+                        .and_then(|raw| raw.result)
+                        .map(|raw| raw.get().to_string()),
                 };
                 if let Some(waiter) = lock(&conn.waiting).remove(id) {
                     let _ = waiter.send(answer);

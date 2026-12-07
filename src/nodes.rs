@@ -176,6 +176,28 @@ impl Registry {
         self.stored(node);
     }
 
+    /// Replaces a node's cached runs with a snapshot checkpoint's complete
+    /// run inventory: runs the node no longer reports go, new ones appear.
+    pub fn replace_runs(
+        &self,
+        node_id: &str,
+        organization_id: &str,
+        runs: BTreeMap<String, Value>,
+    ) {
+        let mut nodes = self.lock();
+        let Some(node) = nodes
+            .get_mut(node_id)
+            .filter(|node| node.organization_id == organization_id)
+        else {
+            return;
+        };
+        node.runs = runs;
+        if node.runs.len() > MAX_RUNS {
+            trim_runs(&mut node.runs);
+        }
+        self.stored(node);
+    }
+
     /// Records a heartbeat with the node's capacity and time.
     pub fn heartbeat_with(&self, id: &str, status: &str, capacity: Option<Value>, at: &str) {
         let mut nodes = self.lock();
@@ -429,6 +451,28 @@ fn trim_runs(runs: &mut BTreeMap<String, Value>) {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_checkpoint_replaces_the_cached_runs_of_its_own_node_only() {
+        let registry = Registry::new();
+        registry.hello(Node {
+            id: "node-1".into(),
+            organization_id: "org-1".into(),
+            ..Node::default()
+        });
+        registry.snapshot(
+            "node-1",
+            "org-1",
+            "gone",
+            serde_json::json!({"runId": "gone"}),
+        );
+        let runs = BTreeMap::from([("kept".to_string(), serde_json::json!({"runId": "kept"}))]);
+        registry.replace_runs("node-1", "other-org", runs.clone());
+        assert!(registry.get("node-1").unwrap().runs.contains_key("gone"));
+        registry.replace_runs("node-1", "org-1", runs.clone());
+        assert_eq!(registry.get("node-1").unwrap().runs, runs);
+    }
+
     use super::*;
     use serde_json::json;
 
