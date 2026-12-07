@@ -53,13 +53,55 @@ event ID; old Office entries remain protected by their own event identity.
 New rows receive full duplicate and conflict checks.
 
 On a WebSocket reconnect, Command sends `node.resume` with its durable cursor and
-validates the returned replay metadata. If the node reports `cursor_expired`,
-Command requests `run.snapshot` for runs currently known in that node's
-registry and replaces those cached run summaries. It does not pretend that a
-run snapshot recreates missing activity, audit, or Office timeline events.
-Those historical entries remain unavailable. Command does not advance the
-node-wide cursor or ACK across the gap: `run.snapshot` is per-run and the
-current Protocol contract has no atomic node-wide snapshot cursor that can
-prove every run and event stream is covered. Cursor expiry therefore still
-requires operator intervention; Command does not invent or depend on an
-unmerged checkpoint wire contract.
+validates the returned replay metadata. What happens when the node reports
+`cursor_expired` depends on whether both sides negotiated
+`node.snapshot_checkpoint.v1` (AUXP ADR 0016). Command accepts that
+capability only together with `node.event_replay.v1`, and only with
+PostgreSQL.
+
+With the capability, Command takes an atomic node snapshot checkpoint:
+
+1. It sends `node.snapshot` with a new `checkpointId`, the expired cursor as
+   `requestedAfterSequence` and `pageSize` 100, then follows `nextPageToken`
+   until the last page. Each page request has its own `commandId`; a page that
+   times out is asked again with the same `commandId` (up to three times).
+2. It keeps the exact bytes of every page result and validates the whole
+   chain with `auxp::snapshot::validate_page_chain`, then checks that the
+   chain's organization, node, checkpoint and starting cursor are the ones it
+   asked for. Nothing is written while pages arrive.
+3. In one transaction it replaces the node's eleven checkpoint projection
+   inventories, records the history gap `(requestedAfterSequence,
+   highWaterSequence]` and moves its cursor to `highWaterSequence`
+   (`apply_node_checkpoint`).
+4. Only after that commit it sends `node.events.ack` with
+   `acknowledgementType: "snapshot_checkpoint"`, the `checkpointId` and
+   `throughSequence` equal to `highWaterSequence`. Its `commandId` is
+   `ack-<checkpointId>`, so a resend is the same command to the node.
+5. When the node accepts the ACK, Command records it
+   (`command_node_checkpoints.acknowledged_at`), replaces the node's cached
+   runs with the checkpoint's run inventory and sends `node.resume` again
+   from the high-water mark. Later events are applied contiguously and
+   acknowledged as usual.
+
+An invalid, refused, foreign or incomplete snapshot writes nothing and leaves
+the cursor where it was; Command then falls back to the per-run refresh below.
+If the connection drops after the commit but before the node accepts the ACK,
+the next connection sends the pending ACK before `node.resume`. A node that
+refuses that ACK is logged and does not hold the stream back.
+
+The run activity API reports the skipped interval as
+`historyGap: {"kind": "snapshot_checkpoint", "fromSequence", "throughSequence"}`.
+The checkpoint carries current state only: activity, approvals, audit and
+Office timeline events inside the gap are not recreated.
+
+Without the capability (older nodes, or the in-memory demo server), Command
+requests `run.snapshot` for runs currently known in that node's registry and
+replaces those cached run summaries. It does not pretend that a run snapshot
+recreates missing activity, audit, or Office timeline events, and it does not
+advance the node-wide cursor or ACK across the gap: `run.snapshot` is per-run
+and cannot prove every run and event stream is covered. Cursor expiry on such
+a node still requires operator intervention.
+
+Nodes built before AUXP defined heartbeat states (agentux-core through
+76a8476) send `node.heartbeat` with `status: "online"`. Command reads it as
+`ready`, the state it meant, so those nodes stay connected.

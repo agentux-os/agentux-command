@@ -41,17 +41,30 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
 /// The largest node message and command connection message.
 const MESSAGE_LIMIT: usize = 4 << 20;
 /// Optional node capabilities this Command implements.
-const SUPPORTED_NODE_CAPABILITIES: &[&str] = &["execution.activity.v1", "node.event_replay.v1"];
+const SUPPORTED_NODE_CAPABILITIES: &[&str] = &[
+    "execution.activity.v1",
+    EVENT_REPLAY_CAPABILITY,
+    SNAPSHOT_CHECKPOINT_CAPABILITY,
+];
+const EVENT_REPLAY_CAPABILITY: &str = "node.event_replay.v1";
+/// Depends on [`EVENT_REPLAY_CAPABILITY`]: accepted only with it.
+const SNAPSHOT_CHECKPOINT_CAPABILITY: &str = "node.snapshot_checkpoint.v1";
 
 fn negotiate_node_capabilities(offered: &[String], durable_node_store: bool) -> Vec<String> {
-    SUPPORTED_NODE_CAPABILITIES
+    let mut accepted: Vec<String> = SUPPORTED_NODE_CAPABILITIES
         .iter()
         .filter(|supported| {
-            (durable_node_store || **supported != "node.event_replay.v1")
+            let durable_only = **supported == EVENT_REPLAY_CAPABILITY
+                || **supported == SNAPSHOT_CHECKPOINT_CAPABILITY;
+            (durable_node_store || !durable_only)
                 && offered.iter().any(|capability| capability == **supported)
         })
         .map(|capability| (*capability).to_string())
-        .collect()
+        .collect();
+    if !accepted.iter().any(|c| c == EVENT_REPLAY_CAPABILITY) {
+        accepted.retain(|c| c != SNAPSHOT_CHECKPOINT_CAPABILITY);
+    }
+    accepted
 }
 
 struct Inner {
@@ -1167,80 +1180,130 @@ fn node_command_params(
 }
 
 fn schedule_node_resume(state: Arc<Inner>, organization_id: String, node_id: String) {
-    tokio::spawn(async move {
-        let replay_capability = state.registry.get(&node_id).is_some_and(|node| {
-            node.organization_id == organization_id
-                && node
-                    .accepted_capabilities
-                    .iter()
-                    .any(|capability| capability == "node.event_replay.v1")
-        });
-        if !replay_capability {
-            return;
+    tokio::spawn(resume_node(state, organization_id, node_id));
+}
+
+fn node_accepted(state: &Inner, organization_id: &str, node_id: &str, capability: &str) -> bool {
+    state.registry.get(node_id).is_some_and(|node| {
+        node.organization_id == organization_id
+            && node.accepted_capabilities.iter().any(|c| c == capability)
+    })
+}
+
+/// What one `node.resume` told Command.
+enum ResumeOutcome {
+    /// Replay is running, or there was nothing to replay.
+    Replaying,
+    /// The node no longer holds events after `cursor`.
+    CursorExpired { cursor: i64 },
+    /// Nothing more to do on this connection (logged).
+    Stopped,
+}
+
+/// Resumes a node's event stream. When the node no longer holds the events
+/// after Command's cursor and both sides negotiated
+/// `node.snapshot_checkpoint.v1`, Command takes an atomic checkpoint and
+/// resumes once more from its high-water mark; otherwise it refreshes the
+/// node's runs with per-run `run.snapshot` (the legacy path).
+async fn resume_node(state: Arc<Inner>, organization_id: String, node_id: String) {
+    if !node_accepted(&state, &organization_id, &node_id, EVENT_REPLAY_CAPABILITY) {
+        return;
+    }
+    let checkpoints = node_accepted(
+        &state,
+        &organization_id,
+        &node_id,
+        SNAPSHOT_CHECKPOINT_CAPABILITY,
+    );
+    if checkpoints && !acknowledge_pending_checkpoint(&state, &organization_id, &node_id).await {
+        return;
+    }
+    let mut recovered = false;
+    loop {
+        match resume_once(&state, &organization_id, &node_id).await {
+            ResumeOutcome::Replaying | ResumeOutcome::Stopped => return,
+            ResumeOutcome::CursorExpired { cursor } => {
+                if checkpoints && !recovered {
+                    match recover_node_checkpoint(&state, &organization_id, &node_id, cursor).await
+                    {
+                        CheckpointOutcome::Acknowledged => {
+                            // Events after the checkpoint are replayed and
+                            // applied in order like any others.
+                            recovered = true;
+                            continue;
+                        }
+                        CheckpointOutcome::Committed => return,
+                        CheckpointOutcome::Failed => {}
+                    }
+                }
+                recover_node_run_snapshots(state, organization_id, node_id).await;
+                return;
+            }
         }
-        let cursor = match state
-            .office
-            .node_event_cursor(&organization_id, &node_id)
-            .await
-        {
-            Ok(cursor) => cursor,
-            Err(error) => {
-                eprintln!("agentux-command: cannot read replay cursor for {node_id}: {error}");
-                return;
-            }
-        };
-        let command_id = format!("resume-{}", random_hex(12));
-        let mut params = node_command_params(&state, &organization_id, &node_id, &command_id);
-        params.insert("lastAcknowledgedSequence".into(), json!(cursor));
-        let response = tokio::time::timeout(
-            Duration::from_secs(30),
-            state.hub.send(&node_id, "node.resume", params),
-        )
-        .await;
-        let response = match response {
-            Ok(Ok(response)) => response,
-            Ok(Err(error)) => {
-                eprintln!(
-                    "agentux-command: cannot resume node event stream for {node_id}: {error}"
-                );
-                return;
-            }
-            Err(_) => {
-                eprintln!("agentux-command: node event replay timed out for {node_id}");
-                return;
-            }
-        };
-        if let Some(error) = response.error {
-            eprintln!(
-                "agentux-command: node {node_id} refused event replay: {}",
-                error.message
-            );
-            return;
+    }
+}
+
+async fn resume_once(state: &Arc<Inner>, organization_id: &str, node_id: &str) -> ResumeOutcome {
+    let cursor = match state
+        .office
+        .node_event_cursor(organization_id, node_id)
+        .await
+    {
+        Ok(cursor) => cursor,
+        Err(error) => {
+            eprintln!("agentux-command: cannot read replay cursor for {node_id}: {error}");
+            return ResumeOutcome::Stopped;
         }
-        let Some(result) = response.result else {
-            eprintln!("agentux-command: node {node_id} returned no event replay result");
-            return;
-        };
-        let replay: auxp::replay::ReplayResult = match serde_json::from_value::<
-            auxp::replay::ReplayResult,
-        >(result)
-        {
+    };
+    let command_id = format!("resume-{}", random_hex(12));
+    let mut params = node_command_params(state, organization_id, node_id, &command_id);
+    params.insert("lastAcknowledgedSequence".into(), json!(cursor));
+    let response = tokio::time::timeout(
+        Duration::from_secs(30),
+        state.hub.send(node_id, "node.resume", params),
+    )
+    .await;
+    let response = match response {
+        Ok(Ok(response)) => response,
+        Ok(Err(error)) => {
+            eprintln!("agentux-command: cannot resume node event stream for {node_id}: {error}");
+            return ResumeOutcome::Stopped;
+        }
+        Err(_) => {
+            eprintln!("agentux-command: node event replay timed out for {node_id}");
+            return ResumeOutcome::Stopped;
+        }
+    };
+    if let Some(error) = response.error {
+        eprintln!(
+            "agentux-command: node {node_id} refused event replay: {}",
+            error.message
+        );
+        return ResumeOutcome::Stopped;
+    }
+    let Some(result) = response.result else {
+        eprintln!("agentux-command: node {node_id} returned no event replay result");
+        return ResumeOutcome::Stopped;
+    };
+    let replay: auxp::replay::ReplayResult =
+        match serde_json::from_value::<auxp::replay::ReplayResult>(result) {
             Ok(replay) if replay.validate().is_ok() => replay,
             _ => {
                 eprintln!("agentux-command: node {node_id} returned invalid event replay metadata");
-                return;
+                return ResumeOutcome::Stopped;
             }
         };
-        if replay.node_id != node_id || replay.requested_after_sequence != cursor {
-            eprintln!(
-                "agentux-command: node {node_id} replay metadata does not match the authenticated request"
-            );
-            return;
-        }
-        if replay.status == auxp::replay::ReplayStatus::Replay {
+    if replay.node_id != node_id || replay.requested_after_sequence != cursor {
+        eprintln!(
+            "agentux-command: node {node_id} replay metadata does not match the authenticated request"
+        );
+        return ResumeOutcome::Stopped;
+    }
+    match replay.status {
+        auxp::replay::ReplayStatus::Replay => {
             let committed = match state
                 .office
-                .node_event_cursor(&organization_id, &node_id)
+                .node_event_cursor(organization_id, node_id)
                 .await
             {
                 Ok(committed) => committed,
@@ -1248,7 +1311,7 @@ fn schedule_node_resume(state: Arc<Inner>, organization_id: String, node_id: Str
                     eprintln!(
                         "agentux-command: cannot verify replay cursor for {node_id}: {error}"
                     );
-                    return;
+                    return ResumeOutcome::Stopped;
                 }
             };
             if committed < replay.high_water_sequence {
@@ -1256,13 +1319,326 @@ fn schedule_node_resume(state: Arc<Inner>, organization_id: String, node_id: Str
                     "agentux-command: node {node_id} reported replay complete through {}, but Command committed only through {committed}",
                     replay.high_water_sequence
                 );
-                return;
+            }
+            ResumeOutcome::Replaying
+        }
+        auxp::replay::ReplayStatus::CursorExpired => ResumeOutcome::CursorExpired { cursor },
+    }
+}
+
+enum CheckpointOutcome {
+    /// Committed and the node accepted its ACK.
+    Acknowledged,
+    /// Committed, but the ACK is still pending (sent again on reconnect).
+    Committed,
+    /// Nothing was written; Command's cursor did not move.
+    Failed,
+}
+
+/// How long one `node.snapshot` page request may wait before it is sent
+/// again with the same commandId.
+const SNAPSHOT_PAGE_TIMEOUT: Duration = Duration::from_secs(30);
+const SNAPSHOT_PAGE_ATTEMPTS: usize = 3;
+
+/// Takes an AUXP atomic node snapshot checkpoint: requests every page,
+/// validates the complete chain from the exact bytes received, commits it
+/// in one transaction, and only then acknowledges it.
+async fn recover_node_checkpoint(
+    state: &Arc<Inner>,
+    organization_id: &str,
+    node_id: &str,
+    cursor: i64,
+) -> CheckpointOutcome {
+    use auxp::snapshot::{MAX_PAGE_BYTES, MAX_PAGE_ENTRIES, MAX_PAGES, MAX_SNAPSHOT_BYTES};
+
+    let checkpoint_id = format!("checkpoint-{}", random_hex(12));
+    let mut pages: Vec<String> = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut page_token: Option<String> = None;
+    loop {
+        if pages.len() >= MAX_PAGES {
+            eprintln!(
+                "agentux-command: node {node_id} snapshot {checkpoint_id} has too many pages"
+            );
+            return CheckpointOutcome::Failed;
+        }
+        let command_id = format!("snapshot-{}", random_hex(12));
+        let mut params = node_command_params(state, organization_id, node_id, &command_id);
+        params.insert("checkpointId".into(), json!(checkpoint_id));
+        params.insert("requestedAfterSequence".into(), json!(cursor));
+        params.insert("pageSize".into(), json!(MAX_PAGE_ENTRIES));
+        if let Some(token) = &page_token {
+            params.insert("pageToken".into(), json!(token));
+        }
+        let mut answer = None;
+        for _ in 0..SNAPSHOT_PAGE_ATTEMPTS {
+            match tokio::time::timeout(
+                SNAPSHOT_PAGE_TIMEOUT,
+                state.hub.send(node_id, "node.snapshot", params.clone()),
+            )
+            .await
+            {
+                Ok(Ok(response)) => {
+                    answer = Some(response);
+                    break;
+                }
+                Ok(Err(error)) => {
+                    eprintln!(
+                        "agentux-command: node {node_id} snapshot {checkpoint_id} interrupted: {error}"
+                    );
+                    return CheckpointOutcome::Failed;
+                }
+                Err(_) => continue,
             }
         }
-        if replay.status == auxp::replay::ReplayStatus::CursorExpired {
-            recover_node_run_snapshots(state, organization_id, node_id).await;
+        let Some(response) = answer else {
+            eprintln!("agentux-command: node {node_id} snapshot {checkpoint_id} page timed out");
+            return CheckpointOutcome::Failed;
+        };
+        if let Some(error) = response.error {
+            eprintln!(
+                "agentux-command: node {node_id} refused snapshot {checkpoint_id}: {}",
+                error.message
+            );
+            return CheckpointOutcome::Failed;
         }
-    });
+        let Some(raw) = response.raw_result else {
+            eprintln!(
+                "agentux-command: node {node_id} snapshot {checkpoint_id} page has no result"
+            );
+            return CheckpointOutcome::Failed;
+        };
+        total_bytes = total_bytes.saturating_add(raw.len());
+        if raw.len() > MAX_PAGE_BYTES || total_bytes > MAX_SNAPSHOT_BYTES {
+            eprintln!(
+                "agentux-command: node {node_id} snapshot {checkpoint_id} exceeds the AUXP size limits"
+            );
+            return CheckpointOutcome::Failed;
+        }
+        let next = serde_json::from_str::<Value>(&raw).ok().and_then(|page| {
+            page.get("nextPageToken")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        });
+        pages.push(raw);
+        match next {
+            Some(token) => page_token = Some(token),
+            None => break,
+        }
+    }
+
+    let encoded: Vec<&[u8]> = pages.iter().map(|page| page.as_bytes()).collect();
+    let chain = match auxp::snapshot::validate_page_chain(&encoded) {
+        Ok(chain) => chain,
+        Err(error) => {
+            eprintln!(
+                "agentux-command: node {node_id} snapshot {checkpoint_id} is invalid: {error}"
+            );
+            return CheckpointOutcome::Failed;
+        }
+    };
+    if chain.organization_id() != organization_id
+        || chain.node_id() != node_id
+        || chain.checkpoint_id() != checkpoint_id
+        || chain.requested_after_sequence() != cursor
+    {
+        eprintln!(
+            "agentux-command: node {node_id} snapshot {checkpoint_id} does not match the authenticated request"
+        );
+        return CheckpointOutcome::Failed;
+    }
+    let entries = chain
+        .entries()
+        .map(|entry| office::CheckpointEntry {
+            projection: checkpoint_projection(entry.projection_type),
+            entry_id: entry.entry_id.clone(),
+            state: entry.state.clone(),
+            removed_at_sequence: entry.removed_at_sequence,
+            run_id: entry.run_id.clone(),
+        })
+        .collect();
+    let checkpoint = match office::NodeCheckpoint::from_validated_pages(
+        organization_id.to_string(),
+        node_id.to_string(),
+        checkpoint_id.clone(),
+        chain.snapshot_id().to_string(),
+        cursor,
+        chain.high_water_sequence(),
+        entries,
+    ) {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            eprintln!(
+                "agentux-command: node {node_id} snapshot {checkpoint_id} is not a valid checkpoint: {error}"
+            );
+            return CheckpointOutcome::Failed;
+        }
+    };
+    if let Err(error) = state.office.apply_node_checkpoint(checkpoint).await {
+        eprintln!(
+            "agentux-command: cannot commit node {node_id} checkpoint {checkpoint_id}: {error}"
+        );
+        return CheckpointOutcome::Failed;
+    }
+    if let Err(error) = chain.validate_checkpoint_ack(
+        organization_id,
+        node_id,
+        &checkpoint_id,
+        chain.high_water_sequence(),
+        cursor,
+    ) {
+        eprintln!(
+            "agentux-command: node {node_id} checkpoint {checkpoint_id} ACK binding: {error}"
+        );
+        return CheckpointOutcome::Committed;
+    }
+    refresh_registry_runs(state, organization_id, node_id, &chain);
+    eprintln!(
+        "agentux-command: node {node_id} replay cursor expired; checkpoint {checkpoint_id} replaced its current state through sequence {}, and events {}..={} stay a history gap",
+        chain.high_water_sequence(),
+        cursor + 1,
+        chain.high_water_sequence()
+    );
+    let pending = office::PendingCheckpointAck {
+        checkpoint_id,
+        requested_after_sequence: cursor,
+        high_water_sequence: chain.high_water_sequence(),
+    };
+    match send_checkpoint_ack(state, organization_id, node_id, &pending).await {
+        AckOutcome::Accepted => CheckpointOutcome::Acknowledged,
+        AckOutcome::Refused | AckOutcome::Unreachable => CheckpointOutcome::Committed,
+    }
+}
+
+fn checkpoint_projection(kind: auxp::snapshot::ProjectionType) -> office::CheckpointProjection {
+    use auxp::snapshot::ProjectionType as P;
+    use office::CheckpointProjection as C;
+    match kind {
+        P::Approval => C::Approval,
+        P::Artifact => C::Artifact,
+        P::Command => C::Command,
+        P::Gate => C::Gate,
+        P::Harness => C::Harness,
+        P::Limit => C::Limit,
+        P::Node => C::Node,
+        P::NodeAlert => C::NodeAlert,
+        P::Run => C::Run,
+        P::Session => C::Session,
+        P::Task => C::Task,
+    }
+}
+
+/// The checkpoint's run inventory is complete: the node's cached runs become
+/// exactly its current run states.
+fn refresh_registry_runs(
+    state: &Inner,
+    organization_id: &str,
+    node_id: &str,
+    chain: &auxp::snapshot::SnapshotPageChain,
+) {
+    let runs = chain
+        .entries()
+        .filter(|entry| entry.projection_type == auxp::snapshot::ProjectionType::Run)
+        .filter_map(|entry| {
+            let state = entry.state.clone()?;
+            let run_id = state.get("runId").and_then(Value::as_str)?.to_string();
+            Some((run_id, state))
+        })
+        .collect();
+    state.registry.replace_runs(node_id, organization_id, runs);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AckOutcome {
+    Accepted,
+    /// The node answered with an error; it stays pending and is sent again
+    /// on the next connection.
+    Refused,
+    /// No answer (not connected, disconnected or timed out).
+    Unreachable,
+}
+
+/// Sends the checkpoint-bound ACK. Its commandId derives from the
+/// checkpoint, so a resend after a restart is the same command to the node.
+async fn send_checkpoint_ack(
+    state: &Inner,
+    organization_id: &str,
+    node_id: &str,
+    pending: &office::PendingCheckpointAck,
+) -> AckOutcome {
+    let command_id = format!("ack-{}", pending.checkpoint_id);
+    let mut params = node_command_params(state, organization_id, node_id, &command_id);
+    params.insert("throughSequence".into(), json!(pending.high_water_sequence));
+    params.insert("acknowledgementType".into(), json!("snapshot_checkpoint"));
+    params.insert("checkpointId".into(), json!(pending.checkpoint_id));
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        state.hub.send(node_id, "node.events.ack", params),
+    )
+    .await
+    {
+        Ok(Ok(response)) if response.error.is_none() => {
+            if let Err(error) = state
+                .office
+                .mark_checkpoint_acknowledged(organization_id, node_id, &pending.checkpoint_id)
+                .await
+            {
+                eprintln!(
+                    "agentux-command: cannot record node {node_id} checkpoint {} ACK: {error}",
+                    pending.checkpoint_id
+                );
+            }
+            AckOutcome::Accepted
+        }
+        Ok(Ok(response)) => {
+            eprintln!(
+                "agentux-command: node {node_id} refused checkpoint {} ACK: {}",
+                pending.checkpoint_id,
+                response.error.map(|e| e.message).unwrap_or_default()
+            );
+            AckOutcome::Refused
+        }
+        Ok(Err(error)) => {
+            eprintln!(
+                "agentux-command: cannot acknowledge node {node_id} checkpoint {}: {error}",
+                pending.checkpoint_id
+            );
+            AckOutcome::Unreachable
+        }
+        Err(_) => {
+            eprintln!(
+                "agentux-command: node {node_id} checkpoint {} ACK timed out",
+                pending.checkpoint_id
+            );
+            AckOutcome::Unreachable
+        }
+    }
+}
+
+/// A checkpoint committed before a crash or a lost ACK is acknowledged
+/// before Command resumes from its high-water mark. Returns whether the
+/// resume may go on: a refusal is logged and does not hold the stream back,
+/// an unreachable node is tried again on its next connection.
+async fn acknowledge_pending_checkpoint(
+    state: &Inner,
+    organization_id: &str,
+    node_id: &str,
+) -> bool {
+    let pending = match state
+        .office
+        .pending_checkpoint_ack(organization_id, node_id)
+        .await
+    {
+        Ok(Some(pending)) => pending,
+        Ok(None) => return true,
+        Err(error) => {
+            eprintln!(
+                "agentux-command: cannot read node {node_id} pending checkpoint ACK: {error}"
+            );
+            return false;
+        }
+    };
+    send_checkpoint_ack(state, organization_id, node_id, &pending).await != AckOutcome::Unreachable
 }
 
 async fn recover_node_run_snapshots(state: Arc<Inner>, organization_id: String, node_id: String) {
@@ -2638,13 +3014,16 @@ async fn run_activity(
         .and_then(Value::as_str);
     let node_id =
         projected_node.or_else(|| events.first().map(|logged| logged.event.node_id.as_str()));
-    let history_gap = if let Some(node_id) = node_id {
-        match s.office.node_event_history_gap(&org, node_id).await {
-            Ok(gap) => gap,
-            Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "activity_log_unavailable"),
+    let (history_gap, checkpoint_gap) = if let Some(node_id) = node_id {
+        match (
+            s.office.node_event_history_gap(&org, node_id).await,
+            s.office.node_checkpoint_gap(&org, node_id).await,
+        ) {
+            (Ok(gap), Ok(checkpoint)) => (gap, checkpoint),
+            _ => return error(StatusCode::SERVICE_UNAVAILABLE, "activity_log_unavailable"),
         }
     } else {
-        None
+        (None, None)
     };
     let node = node_id
         .and_then(|id| s.registry.get(id))
@@ -2671,10 +3050,19 @@ async fn run_activity(
         body["nodeId"] = json!(node.id);
     }
     if let Some(through_sequence) = history_gap {
-        body["historyGap"] = json!({
-            "kind": "unverified_legacy_prefix",
-            "throughSequence": through_sequence,
-        });
+        // A snapshot checkpoint skipped a known interval; anything else is
+        // history acknowledged before Command kept a verifiable ledger.
+        body["historyGap"] = match checkpoint_gap {
+            Some((from_sequence, through)) if through == through_sequence => json!({
+                "kind": "snapshot_checkpoint",
+                "fromSequence": from_sequence,
+                "throughSequence": through_sequence,
+            }),
+            _ => json!({
+                "kind": "unverified_legacy_prefix",
+                "throughSequence": through_sequence,
+            }),
+        };
     }
     reply(StatusCode::OK, body)
 }

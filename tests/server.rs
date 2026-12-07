@@ -34,8 +34,12 @@ async fn in_memory_command_omits_replay_capability_and_rejects_event_identity_co
     let store = Arc::new(office::Store::new());
     let app = Handler::with_office(store.clone()).router();
     let mut hello = hello("org-a", "node-a");
-    hello["params"]["capabilities"] =
-        json!(["execution.activity.v1", "node.event_replay.v1", "run.start"]);
+    hello["params"]["capabilities"] = json!([
+        "execution.activity.v1",
+        "node.event_replay.v1",
+        "node.snapshot_checkpoint.v1",
+        "run.start"
+    ]);
     let (status, response) = call(&app, "POST", "/v1/protocol/messages", "", Some(hello)).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{response}");
     assert_eq!(

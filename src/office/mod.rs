@@ -71,6 +71,33 @@ pub trait OfficeRepository: Send + Sync {
             "node checkpoints are not implemented by this store".into(),
         ))
     }
+    /// The most recent `(fromSequence, throughSequence)` interval a snapshot
+    /// checkpoint skipped: events in it were never received.
+    async fn node_checkpoint_gap(
+        &self,
+        _organization_id: &str,
+        _node_id: &str,
+    ) -> Result<Option<(i64, i64)>, Error> {
+        Ok(None)
+    }
+    /// The node's latest committed checkpoint when its ACK has not yet been
+    /// accepted by the node.
+    async fn pending_checkpoint_ack(
+        &self,
+        _organization_id: &str,
+        _node_id: &str,
+    ) -> Result<Option<PendingCheckpointAck>, Error> {
+        Ok(None)
+    }
+    /// Records that the node accepted the ACK for this checkpoint.
+    async fn mark_checkpoint_acknowledged(
+        &self,
+        _organization_id: &str,
+        _node_id: &str,
+        _checkpoint_id: &str,
+    ) -> Result<(), Error> {
+        Ok(())
+    }
     /// Part of an organization's event log, oldest first.
     async fn events(&self, organization_id: &str, replay: &Replay) -> Result<Vec<Logged>, Error>;
     async fn resolve_approval(
@@ -78,6 +105,14 @@ pub trait OfficeRepository: Send + Sync {
         approval_id: &str,
         request: ResolutionRequest,
     ) -> Result<ResolutionResponse, Error>;
+}
+
+/// A committed checkpoint whose `node.events.ack` the node has not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingCheckpointAck {
+    pub checkpoint_id: String,
+    pub requested_after_sequence: i64,
+    pub high_water_sequence: i64,
 }
 
 /// The projection inventories carried by the accepted checkpoint contract.
@@ -635,6 +670,12 @@ pub struct Store {
     state: Mutex<MemoryState>,
 }
 
+struct MemoryCheckpoint {
+    ack: PendingCheckpointAck,
+    digest: String,
+    acknowledged: bool,
+}
+
 struct MemoryState {
     projections: HashMap<String, Projection>,
     /// Approval status by organization and approval.
@@ -649,7 +690,7 @@ struct MemoryState {
     node_events: HashMap<(String, String, i64), NodeEvent>,
     node_event_ids: HashMap<(String, String, String), i64>,
     node_event_cursors: HashMap<(String, String), i64>,
-    checkpoints: HashMap<(String, String), (String, i64, String)>,
+    checkpoints: HashMap<(String, String), MemoryCheckpoint>,
     checkpoint_entries: HashMap<(String, String, String), CheckpointEntry>,
     checkpoint_gaps: Vec<(String, String, i64, i64)>,
 }
@@ -951,6 +992,50 @@ impl OfficeRepository for Store {
             .max())
     }
 
+    async fn node_checkpoint_gap(
+        &self,
+        organization_id: &str,
+        node_id: &str,
+    ) -> Result<Option<(i64, i64)>, Error> {
+        Ok(self
+            .lock()
+            .checkpoint_gaps
+            .iter()
+            .filter(|(org, node, _, _)| org == organization_id && node == node_id)
+            .map(|(_, _, from, through)| (*from, *through))
+            .max_by_key(|(_, through)| *through))
+    }
+
+    async fn pending_checkpoint_ack(
+        &self,
+        organization_id: &str,
+        node_id: &str,
+    ) -> Result<Option<PendingCheckpointAck>, Error> {
+        Ok(self
+            .lock()
+            .checkpoints
+            .get(&(organization_id.to_string(), node_id.to_string()))
+            .filter(|checkpoint| !checkpoint.acknowledged)
+            .map(|checkpoint| checkpoint.ack.clone()))
+    }
+
+    async fn mark_checkpoint_acknowledged(
+        &self,
+        organization_id: &str,
+        node_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), Error> {
+        if let Some(checkpoint) = self
+            .lock()
+            .checkpoints
+            .get_mut(&(organization_id.to_string(), node_id.to_string()))
+            .filter(|checkpoint| checkpoint.ack.checkpoint_id == checkpoint_id)
+        {
+            checkpoint.acknowledged = true;
+        }
+        Ok(())
+    }
+
     async fn apply_node_checkpoint(
         &self,
         checkpoint: NodeCheckpoint,
@@ -964,17 +1049,17 @@ impl OfficeRepository for Store {
         let serialized =
             serde_json::to_vec(&checkpoint).map_err(|e| Error::Invalid(e.to_string()))?;
         let digest = format!("{:x}", sha2::Sha256::digest(serialized));
-        if let Some((id, high, previous_digest)) = state.checkpoints.get(&key) {
-            if id == &checkpoint.checkpoint_id
-                && *high == checkpoint.high_water_sequence
-                && previous_digest == &digest
+        if let Some(prior) = state.checkpoints.get(&key) {
+            if prior.ack.checkpoint_id == checkpoint.checkpoint_id
+                && prior.ack.high_water_sequence == checkpoint.high_water_sequence
+                && prior.digest == digest
             {
                 return Ok(CheckpointReceipt {
-                    contiguous_sequence: *high,
+                    contiguous_sequence: prior.ack.high_water_sequence,
                     duplicate: true,
                 });
             }
-            if id == &checkpoint.checkpoint_id {
+            if prior.ack.checkpoint_id == checkpoint.checkpoint_id {
                 return Err(Error::conflict(
                     "checkpoint_identity_conflict",
                     "checkpoint ID was reused with different content",
@@ -1010,11 +1095,15 @@ impl OfficeRepository for Store {
         }
         state.checkpoints.insert(
             key.clone(),
-            (
-                checkpoint.checkpoint_id,
-                checkpoint.high_water_sequence,
+            MemoryCheckpoint {
+                ack: PendingCheckpointAck {
+                    checkpoint_id: checkpoint.checkpoint_id,
+                    requested_after_sequence: checkpoint.requested_after_sequence,
+                    high_water_sequence: checkpoint.high_water_sequence,
+                },
                 digest,
-            ),
+                acknowledged: false,
+            },
         );
         state
             .node_event_cursors

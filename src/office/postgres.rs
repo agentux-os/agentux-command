@@ -13,9 +13,9 @@ use tokio_postgres::types::Json;
 
 use super::{
     CheckpointReceipt, Error, Event, Logged, NodeCheckpoint, NodeEvent, NodeEventReceipt,
-    OfficeRepository, Projection, Replay, ResolutionRequest, ResolutionResponse,
-    apply_projection_event, empty_projection, migrate, prepare, stamp_definition, validate_event,
-    validate_resolution,
+    OfficeRepository, PendingCheckpointAck, Projection, Replay, ResolutionRequest,
+    ResolutionResponse, apply_projection_event, empty_projection, migrate, prepare,
+    stamp_definition, validate_event, validate_resolution,
 };
 use crate::now_rfc3339;
 
@@ -556,7 +556,7 @@ impl OfficeRepository for PostgresStore {
                 &[&checkpoint.organization_id,&checkpoint.node_id,&entry.projection.as_str(),&entry.entry_id,&entry.state.as_ref().map(Json),&entry.removed_at_sequence,&entry.run_id,&checkpoint.checkpoint_id])
                 .await.map_err(storage("persist checkpoint projection"))?;
         }
-        tx.execute("INSERT INTO command_node_checkpoints (organization_id,node_id,checkpoint_id,snapshot_id,requested_after_sequence,high_water_sequence,content_sha256) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (organization_id,node_id) DO UPDATE SET checkpoint_id=EXCLUDED.checkpoint_id,snapshot_id=EXCLUDED.snapshot_id,requested_after_sequence=EXCLUDED.requested_after_sequence,high_water_sequence=EXCLUDED.high_water_sequence,content_sha256=EXCLUDED.content_sha256,applied_at=now()",
+        tx.execute("INSERT INTO command_node_checkpoints (organization_id,node_id,checkpoint_id,snapshot_id,requested_after_sequence,high_water_sequence,content_sha256) VALUES ($1,$2,$3,$4,$5,$6,$7) ON CONFLICT (organization_id,node_id) DO UPDATE SET checkpoint_id=EXCLUDED.checkpoint_id,snapshot_id=EXCLUDED.snapshot_id,requested_after_sequence=EXCLUDED.requested_after_sequence,high_water_sequence=EXCLUDED.high_water_sequence,content_sha256=EXCLUDED.content_sha256,applied_at=now(),acknowledged_at=NULL",
             &[&checkpoint.organization_id,&checkpoint.node_id,&checkpoint.checkpoint_id,&checkpoint.snapshot_id,&checkpoint.requested_after_sequence,&checkpoint.high_water_sequence,&digest]).await.map_err(storage("persist checkpoint identity"))?;
         if checkpoint.high_water_sequence > checkpoint.requested_after_sequence {
             tx.execute("INSERT INTO command_node_history_gaps (organization_id,node_id,checkpoint_id,from_sequence,through_sequence) VALUES ($1,$2,$3,$4,$5)",
@@ -606,6 +606,65 @@ impl OfficeRepository for PostgresStore {
             .await
             .map_err(storage("read node event history gap"))?
             .get(0))
+    }
+
+    async fn node_checkpoint_gap(
+        &self,
+        organization_id: &str,
+        node_id: &str,
+    ) -> Result<Option<(i64, i64)>, Error> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query_opt(
+                "SELECT from_sequence, through_sequence FROM command_node_history_gaps
+                  WHERE organization_id=$1 AND node_id=$2
+                  ORDER BY through_sequence DESC LIMIT 1",
+                &[&organization_id, &node_id],
+            )
+            .await
+            .map_err(storage("read node checkpoint gap"))?
+            .map(|row| (row.get(0), row.get(1))))
+    }
+
+    async fn pending_checkpoint_ack(
+        &self,
+        organization_id: &str,
+        node_id: &str,
+    ) -> Result<Option<PendingCheckpointAck>, Error> {
+        let client = self.pool.get().await?;
+        Ok(client
+            .query_opt(
+                "SELECT checkpoint_id, requested_after_sequence, high_water_sequence
+                   FROM command_node_checkpoints
+                  WHERE organization_id=$1 AND node_id=$2 AND acknowledged_at IS NULL",
+                &[&organization_id, &node_id],
+            )
+            .await
+            .map_err(storage("read pending checkpoint acknowledgement"))?
+            .map(|row| PendingCheckpointAck {
+                checkpoint_id: row.get(0),
+                requested_after_sequence: row.get(1),
+                high_water_sequence: row.get(2),
+            }))
+    }
+
+    async fn mark_checkpoint_acknowledged(
+        &self,
+        organization_id: &str,
+        node_id: &str,
+        checkpoint_id: &str,
+    ) -> Result<(), Error> {
+        let client = self.pool.get().await?;
+        client
+            .execute(
+                "UPDATE command_node_checkpoints SET acknowledged_at=now()
+                  WHERE organization_id=$1 AND node_id=$2 AND checkpoint_id=$3
+                    AND acknowledged_at IS NULL",
+                &[&organization_id, &node_id, &checkpoint_id],
+            )
+            .await
+            .map_err(storage("record checkpoint acknowledgement"))?;
+        Ok(())
     }
 
     async fn events(&self, organization_id: &str, replay: &Replay) -> Result<Vec<Logged>, Error> {

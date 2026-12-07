@@ -1662,3 +1662,316 @@ async fn postgres_checkpoint_failure_rolls_back_projection_checkpoint_gap_and_cu
     assert_eq!(row.get::<_, i64>(3), 2);
     assert_eq!(row.get::<_, i64>(4), 1);
 }
+
+/// Valid page chains copied from agentux-protocol 525d85e,
+/// fixtures/v1/node-snapshot.json `pages.valid`.
+fn snapshot_chain() -> Vec<serde_json::Value> {
+    let chains: Vec<Vec<serde_json::Value>> =
+        serde_json::from_str(include_str!("fixtures/node-snapshot-chains.json")).unwrap();
+    chains.into_iter().next().unwrap()
+}
+
+/// A node on its command connection, answering Command's requests by hand.
+struct FakeNode {
+    socket: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+}
+
+impl FakeNode {
+    async fn connect(address: &str, node: &str) -> Self {
+        let mut request = format!("ws://{address}/v1/protocol/connect?nodeId={node}")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", "Bearer s3cret".parse().unwrap());
+        let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        Self { socket }
+    }
+
+    async fn next(&mut self) -> Option<serde_json::Value> {
+        loop {
+            let message =
+                tokio::time::timeout(std::time::Duration::from_secs(5), self.socket.next())
+                    .await
+                    .ok()??
+                    .ok()?;
+            if let tungstenite::Message::Text(text) = message {
+                return Some(serde_json::from_str(&text).unwrap());
+            }
+        }
+    }
+
+    async fn expect(&mut self, method: &str) -> serde_json::Value {
+        let request = self
+            .next()
+            .await
+            .unwrap_or_else(|| panic!("expected {method}"));
+        assert_eq!(request["method"], method, "{request}");
+        request
+    }
+
+    async fn answer(&mut self, request: &serde_json::Value, result: serde_json::Value) {
+        self.send(json!({"jsonrpc": "2.0", "id": request["id"], "result": result}))
+            .await;
+    }
+
+    async fn refuse(&mut self, request: &serde_json::Value, message: &str) {
+        self.send(json!({"jsonrpc": "2.0", "id": request["id"],
+            "error": {"code": -32000, "message": message}}))
+            .await;
+    }
+
+    async fn send(&mut self, value: serde_json::Value) {
+        self.socket
+            .send(tungstenite::Message::Text(value.to_string().into()))
+            .await
+            .unwrap();
+    }
+
+    /// Answers `node.resume` from `after`: expired, or nothing to replay.
+    async fn resume(&mut self, node: &str, after: i64, expired: bool) {
+        let request = self.expect("node.resume").await;
+        assert_eq!(request["params"]["lastAcknowledgedSequence"], after);
+        let result = if expired {
+            json!({"status": "cursor_expired", "nodeId": node, "requestedAfterSequence": after,
+                "oldestAvailableSequence": 50, "highWaterSequence": 57,
+                "eventsReplayed": 0, "snapshotRequired": true})
+        } else {
+            json!({"status": "replay", "nodeId": node, "requestedAfterSequence": after,
+                "oldestAvailableSequence": after, "highWaterSequence": after,
+                "eventsReplayed": 0, "snapshotRequired": false})
+        };
+        self.answer(&request, result).await;
+    }
+
+    /// Serves one `node.snapshot` page request with `page`, bound to the
+    /// checkpoint Command asked for. Returns the request.
+    async fn serve_page(&mut self, mut page: serde_json::Value) -> serde_json::Value {
+        let request = self.expect("node.snapshot").await;
+        assert_eq!(request["params"]["requestedAfterSequence"], 40);
+        assert_eq!(request["params"]["pageSize"], 100);
+        assert_eq!(request["params"].get("pageToken"), page.get("pageToken"));
+        page["checkpointId"] = request["params"]["checkpointId"].clone();
+        self.answer(&request, page).await;
+        request
+    }
+}
+
+/// A Command on a fresh schema with node-a (org-a) said hello, offering
+/// replay and snapshot checkpoints, and a cursor already at sequence 40.
+async fn checkpoint_command() -> Option<(String, deadpool_postgres::Pool)> {
+    let (_, pool, _, schema) = store().await?;
+    let handler = Handler::postgres(&url_with_schema(&schema))
+        .await
+        .unwrap()
+        .with_node_tokens(parse_node_tokens("node-a=s3cret"));
+    let app = handler.router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(axum::serve(listener, app.clone()).into_future());
+    let hello = json!({
+        "jsonrpc": "2.0", "id": "hello", "method": "node.hello",
+        "params": common::params("org-a", "node-a", json!({
+            "capabilities": ["node.event_replay.v1", "node.snapshot_checkpoint.v1"],
+            "agentuxVersion": "test", "supportedProtocolVersions": ["v1"]
+        }))
+    });
+    let (status, response) =
+        common::call(&app, "POST", "/v1/protocol/messages", "s3cret", Some(hello)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    assert_eq!(
+        response["result"]["acceptedCapabilities"],
+        json!(["node.event_replay.v1", "node.snapshot_checkpoint.v1"])
+    );
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO command_node_event_cursors (organization_id, node_id, contiguous_sequence)
+             VALUES ('org-a', 'node-a', 40)
+             ON CONFLICT (organization_id, node_id) DO UPDATE SET contiguous_sequence = 40",
+            &[],
+        )
+        .await
+        .unwrap();
+    Some((address, pool))
+}
+
+/// (cursor, checkpoint rows, acknowledged checkpoints, projection rows, gaps)
+async fn checkpoint_state(pool: &deadpool_postgres::Pool) -> (i64, i64, i64, i64, Vec<(i64, i64)>) {
+    let client = pool.get().await.unwrap();
+    let count = |sql: &'static str| {
+        let client = &client;
+        async move { client.query_one(sql, &[]).await.unwrap().get::<_, i64>(0) }
+    };
+    let cursor = count("SELECT contiguous_sequence FROM command_node_event_cursors WHERE organization_id='org-a' AND node_id='node-a'").await;
+    let checkpoints = count("SELECT count(*) FROM command_node_checkpoints").await;
+    let acknowledged =
+        count("SELECT count(*) FROM command_node_checkpoints WHERE acknowledged_at IS NOT NULL")
+            .await;
+    let projections = count("SELECT count(*) FROM command_node_checkpoint_projections").await;
+    let gaps = client
+        .query(
+            "SELECT from_sequence, through_sequence FROM command_node_history_gaps ORDER BY 1",
+            &[],
+        )
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    (cursor, checkpoints, acknowledged, projections, gaps)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_cursor_takes_a_whole_validated_checkpoint_before_acknowledging_it() {
+    let Some((address, pool)) = checkpoint_command().await else {
+        return;
+    };
+    let chain = snapshot_chain();
+    let mut node = FakeNode::connect(&address, "node-a").await;
+    node.resume("node-a", 40, true).await;
+
+    let first = node.serve_page(chain[0].clone()).await;
+    let checkpoint_id = first["params"]["checkpointId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!checkpoint_id.is_empty());
+    // Nothing is written while pages are still arriving.
+    assert_eq!(checkpoint_state(&pool).await, (40, 0, 0, 0, vec![]));
+    let second = node.serve_page(chain[1].clone()).await;
+    assert_eq!(second["params"]["checkpointId"], checkpoint_id.as_str());
+    assert_ne!(second["params"]["commandId"], first["params"]["commandId"]);
+
+    // The ACK comes only after the checkpoint is committed in full.
+    let ack = node.expect("node.events.ack").await;
+    assert_eq!(ack["params"]["acknowledgementType"], "snapshot_checkpoint");
+    assert_eq!(ack["params"]["checkpointId"], checkpoint_id.as_str());
+    assert_eq!(ack["params"]["throughSequence"], 57);
+    assert_eq!(
+        checkpoint_state(&pool).await,
+        (57, 1, 0, 13, vec![(41, 57)])
+    );
+    node.answer(&ack, json!({})).await;
+
+    // Events after the checkpoint are then replayed from its high-water mark.
+    node.resume("node-a", 57, false).await;
+    assert_eq!(
+        checkpoint_state(&pool).await,
+        (57, 1, 1, 13, vec![(41, 57)])
+    );
+    let event = json!({
+        "jsonrpc": "2.0", "method": "harness.status",
+        "params": common::params("org-a", "node-a", json!({
+            "eventId": "after-checkpoint", "sequence": 58,
+            "harnesses": [{"id": "codex", "signedIn": true}]
+        }))
+    });
+    node.send(event).await;
+    let ack = node.expect("node.events.ack").await;
+    assert_eq!(ack["params"]["throughSequence"], 58);
+    assert!(ack["params"].get("checkpointId").is_none());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_invalid_refused_or_foreign_snapshot_never_moves_the_cursor() {
+    let Some((address, pool)) = checkpoint_command().await else {
+        return;
+    };
+    let chain = snapshot_chain();
+
+    // A page that changes the snapshot's manifest mid-chain.
+    let mut node = FakeNode::connect(&address, "node-a").await;
+    node.resume("node-a", 40, true).await;
+    node.serve_page(chain[0].clone()).await;
+    let mut tampered = chain[1].clone();
+    tampered["snapshotId"] = json!("another-snapshot");
+    node.serve_page(tampered).await;
+    assert!(node.next().await.is_none(), "no ACK for an invalid chain");
+    assert_eq!(checkpoint_state(&pool).await, (40, 0, 0, 0, vec![]));
+    drop(node);
+
+    // The node refuses the snapshot.
+    let mut node = FakeNode::connect(&address, "node-a").await;
+    node.resume("node-a", 40, true).await;
+    let request = node.expect("node.snapshot").await;
+    node.refuse(&request, "snapshot_expired").await;
+    assert!(node.next().await.is_none(), "no ACK for a refused snapshot");
+    assert_eq!(checkpoint_state(&pool).await, (40, 0, 0, 0, vec![]));
+    drop(node);
+
+    // A chain for another node.
+    let mut node = FakeNode::connect(&address, "node-a").await;
+    node.resume("node-a", 40, true).await;
+    for page in &chain {
+        let mut page = page.clone();
+        page["nodeId"] = json!("node-b");
+        node.serve_page(page).await;
+    }
+    assert!(node.next().await.is_none(), "no ACK for a foreign chain");
+    assert_eq!(checkpoint_state(&pool).await, (40, 0, 0, 0, vec![]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_committed_checkpoint_whose_ack_was_lost_is_acknowledged_on_reconnect() {
+    let Some((address, pool)) = checkpoint_command().await else {
+        return;
+    };
+    let chain = snapshot_chain();
+    let mut node = FakeNode::connect(&address, "node-a").await;
+    node.resume("node-a", 40, true).await;
+    node.serve_page(chain[0].clone()).await;
+    node.serve_page(chain[1].clone()).await;
+    let lost = node.expect("node.events.ack").await;
+    // The connection drops before the node answers.
+    drop(node);
+    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    assert_eq!(
+        checkpoint_state(&pool).await,
+        (57, 1, 0, 13, vec![(41, 57)])
+    );
+
+    let mut node = FakeNode::connect(&address, "node-a").await;
+    let again = node.expect("node.events.ack").await;
+    assert_eq!(again["params"]["commandId"], lost["params"]["commandId"]);
+    assert_eq!(
+        again["params"]["checkpointId"],
+        lost["params"]["checkpointId"]
+    );
+    assert_eq!(again["params"]["throughSequence"], 57);
+    node.answer(&again, json!({})).await;
+    node.resume("node-a", 57, false).await;
+    assert_eq!(
+        checkpoint_state(&pool).await,
+        (57, 1, 1, 13, vec![(41, 57)])
+    );
+}
+
+#[tokio::test]
+async fn snapshot_checkpoints_are_accepted_only_with_event_replay() {
+    let Some((_, _, _, schema)) = store().await else {
+        return;
+    };
+    let app = Handler::postgres(&url_with_schema(&schema))
+        .await
+        .unwrap()
+        .with_node_tokens(parse_node_tokens("node-a=s3cret"))
+        .router();
+    let hello = json!({
+        "jsonrpc": "2.0", "id": "hello", "method": "node.hello",
+        "params": common::params("org-a", "node-a", json!({
+            "capabilities": ["node.snapshot_checkpoint.v1", "execution.activity.v1"],
+            "agentuxVersion": "test", "supportedProtocolVersions": ["v1"]
+        }))
+    });
+    let (status, response) =
+        common::call(&app, "POST", "/v1/protocol/messages", "s3cret", Some(hello)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    assert_eq!(
+        response["result"]["acceptedCapabilities"],
+        json!(["execution.activity.v1"])
+    );
+}
