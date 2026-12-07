@@ -13,11 +13,11 @@ RUN cargo build --release --locked --bins \
 
 FROM docker.io/library/debian:bookworm-slim
 # AgentUX Office, served at /office/ (agentux-apps release, checked).
-ARG AGENTUX_OFFICE_VERSION=0.1.0
-ARG AGENTUX_OFFICE_SHA256=cd8103c327fb0bf029398960c3f9edbf9525dfd8a3f0ff83dc3fe241b2085696
+ARG AGENTUX_OFFICE_VERSION=0.1.1
+ARG AGENTUX_OFFICE_SHA256=b9959e673be48e69e361115e9cb6da3b36e011f171390cc1003e595c8513c23a
 # AgentUX Command console, served at /console/ (agentux-apps release, checked).
-ARG AGENTUX_CONSOLE_VERSION=0.1.2
-ARG AGENTUX_CONSOLE_SHA256=1a6bd74352a8fd4b13111198c35e2f82f404b12187bb8dc07aa6f3d085adbfaa
+ARG AGENTUX_CONSOLE_VERSION=0.1.3
+ARG AGENTUX_CONSOLE_SHA256=f4fd66a3495f1236d393838e29707cedcb06e992592fcc6c404f04341ff7772b
 # curl is the Quadlet's health check (curl --fail http://localhost:8080/healthz).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
