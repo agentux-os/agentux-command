@@ -70,6 +70,11 @@ node_request() {
     [ -n "$request" ]
 }
 
+approval_pending() {
+    api GET "/v1/office/projection?organizationId=$org"
+    jq -e --arg a "$1" 'any(.approvals[]?; .id == $a and .status == "pending")' <<<"$body" >/dev/null
+}
+
 decide() {
     api POST "/v1/approvals/$1/resolve" "{\"organizationId\":\"$org\",\"decision\":\"approved\",\"idempotencyKey\":\"staging-$1\"}"
     expect 200 "deciding $1"
@@ -85,7 +90,7 @@ start_mission() {
 # Drives a mission run to completion: approves what its node asks, then
 # passes its gate.
 finish_mission() {
-    local id=$1 deadline=$((SECONDS + 300)) status step
+    local id=$1 deadline=$((SECONDS + 300)) status step gate
     while [ $SECONDS -lt $deadline ]; do
         run_of "$id"
         status=$(jq -r .status <<<"$body")
@@ -95,7 +100,10 @@ finish_mission() {
             failed | cancelled) echo "mission run $id $status: $(head -c 800 <<<"$body")" >&2; return 1 ;;
         esac
         if [ "$step" = review ] && [ "$status" = waiting ]; then
-            decide "$(jq -r .steps.review.approvalId <<<"$body")"
+            # Decided once the Office shows it: after an outage the gate can
+            # wait a tick for its approval to be recorded again.
+            gate=$(jq -r .steps.review.approvalId <<<"$body")
+            approval_pending "$gate" && decide "$gate"
         elif node_request; then
             decide "$request"
             jq -e '.delivery.delivered == true' <<<"$body" >/dev/null || { echo "decision not delivered to the node: $body" >&2; return 1; }
