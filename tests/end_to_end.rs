@@ -735,7 +735,11 @@ async fn an_organization_runs_a_mission_on_a_real_node_through_a_human_gate() {
         "timed out waiting for the review gate; last run: {last_run:#}; last projection: {last_projection:#}"
     );
     assert!(!decided.is_empty(), "the node asked to approve its plan");
-    let run = wait_for_run(&app, &run_id, "the human gate", |r| r["step"] == "review").await;
+    // The run reaches the review step before it starts waiting on it.
+    let run = wait_for_run(&app, &run_id, "the human gate", |r| {
+        r["step"] == "review" && r["status"] == "waiting"
+    })
+    .await;
     assert_eq!(run["status"], "waiting");
     assert_eq!(run["steps"]["implement"]["status"], "done");
     let approval = run["steps"]["review"]["approvalId"]

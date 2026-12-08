@@ -3227,18 +3227,39 @@ impl missions::Nodes for NodesVia<'_> {
             .is_some_and(|node| node.organization_id == organization_id)
     }
 
-    fn pick(&self, organization_id: &str) -> Option<String> {
-        let mut nodes: Vec<String> = self
+    fn place(
+        &self,
+        organization_id: &str,
+        requirements: &missions::Requirements,
+    ) -> Result<missions::Placement, String> {
+        let connected: Vec<nodes::Node> = self
             .0
             .registry
             .list()
             .into_iter()
             .filter(|n| n.organization_id == organization_id && n.presence == "online")
-            .map(|n| n.id)
-            .filter(|id| self.0.hub.connected(id))
+            .filter(|n| self.0.hub.connected(&n.id))
             .collect();
-        nodes.sort();
-        nodes.into_iter().next()
+        nodes::place(connected, &requirements.harnesses)
+            .map(|(node_id, reason)| missions::Placement { node_id, reason })
+    }
+
+    fn suits(
+        &self,
+        organization_id: &str,
+        node_id: &str,
+        requirements: &missions::Requirements,
+    ) -> Result<(), String> {
+        let node = self
+            .0
+            .registry
+            .get(node_id)
+            .filter(|node| node.organization_id == organization_id)
+            .ok_or_else(|| "is not available in the run organization".to_string())?;
+        match node.unmet(&requirements.harnesses) {
+            Some(why) => Err(why),
+            None => Ok(()),
+        }
     }
 
     async fn command(

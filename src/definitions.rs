@@ -147,6 +147,36 @@ pub fn validate(document: &Value, organization_id: &str) -> Vec<String> {
             text(mission, "owner_role_id"),
         );
     }
+    for mission in list(document, "missions") {
+        let Some(requirements) = mission.get("node_requirements") else {
+            continue;
+        };
+        let id = text(mission, "id");
+        let Some(requirements) = requirements.as_object() else {
+            problems.push(format!(
+                "mission {id:?}: node_requirements must be an object"
+            ));
+            continue;
+        };
+        for key in requirements.keys().filter(|key| *key != "harnesses") {
+            problems.push(format!(
+                "mission {id:?}: node_requirements.{key} is not a requirement Command can check"
+            ));
+        }
+        if let Some(harnesses) = requirements.get("harnesses") {
+            let valid = harnesses.as_array().is_some_and(|list| {
+                list.iter().all(|h| {
+                    h.as_str()
+                        .is_some_and(|h| !h.trim().is_empty() && h.chars().count() <= 128)
+                })
+            });
+            if !valid {
+                problems.push(format!(
+                    "mission {id:?}: node_requirements.harnesses must list harness ids"
+                ));
+            }
+        }
+    }
     for agent in list(document, "agents") {
         refers(
             &mut problems,
@@ -1030,6 +1060,38 @@ mod tests {
     #[test]
     fn the_contracts_example_validates() {
         assert_eq!(validate(&example(), "acme"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn node_requirements_name_only_what_command_can_check() {
+        let with = |requirements: Value| {
+            let mut doc = example();
+            doc["missions"][0]["node_requirements"] = requirements;
+            validate(&doc, "acme")
+        };
+        assert!(with(json!({"harnesses": ["codex", "claude"]})).is_empty());
+        assert!(with(json!({})).is_empty());
+        for (requirements, problem) in [
+            (json!(["codex"]), "node_requirements must be an object"),
+            (
+                json!({"harnesses": "codex"}),
+                "node_requirements.harnesses must list harness ids",
+            ),
+            (
+                json!({"harnesses": [""]}),
+                "node_requirements.harnesses must list harness ids",
+            ),
+            (
+                json!({"gpu": true}),
+                "node_requirements.gpu is not a requirement Command can check",
+            ),
+        ] {
+            let problems = with(requirements);
+            assert!(
+                problems.iter().any(|p| p.contains(problem)),
+                "{problem:?} not in {problems:?}"
+            );
+        }
     }
 
     #[test]

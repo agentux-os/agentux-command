@@ -52,10 +52,10 @@ That contract is defined in [AgentUX Protocol](https://github.com/agentux-os/age
 - Organization cost and incident aggregates over a time window, by node, harness, mission or outcome, from reported values only ([docs/aggregates.md](docs/aggregates.md))
 - OIDC operator sessions and capability-checked Console and Office access
 - Durable one-time and recurring mission schedules with timezone-aware cron, missed-run and overlap policies, firing history, and run links
+- Requirement-aware node placement: missions can require agent CLIs, and runs go to the least busy ready node that reports them (see [Missions](#missions))
 
 ## Planned capabilities
 
-- **Capability-aware placement:** runs may name a node; otherwise Command currently picks the lexicographically first online, connected node in the organization. It does not yet match mission requirements to advertised node capabilities. See [#67](https://github.com/agentux-os/agentux-command/issues/67).
 - **Approval decisions through messaging channels** ([#59](https://github.com/agentux-os/agentux-command/issues/59)) and **organization-shared tool catalogs and policies** ([#57](https://github.com/agentux-os/agentux-command/issues/57)).
 
 ## Non-goals
@@ -279,8 +279,8 @@ POST /v1/organizations/<org>/schedules/<schedule>/resume  node.command
 DELETE /v1/organizations/<org>/schedules/<schedule>  node.command        (soft delete)
 ```
 
-- **agent** steps go to a node of the organization (the run's `nodeId`, or
-  one that is connected and online) as AUXP `run.start`, with command id
+- **agent** steps go to a node of the organization as AUXP `run.start` (see
+  [Placement](#placement) for which node), with command id
   `<run>:<step>:<attempt>`, so a resend after a crash is the same command.
   The node's `run.completed` or `run.failed` ends the step. If Command
   missed those, it asks the node (`run.snapshot`) every minute. A step
@@ -311,6 +311,40 @@ DELETE /v1/organizations/<org>/schedules/<schedule>  node.command        (soft d
   (`/office/schedules.html`) and in the Command console's Schedules view
   ([agentux-apps #23](https://github.com/agentux-os/agentux-apps/issues/23)),
   both on this API.
+
+### Placement
+
+A mission can declare what its node needs in the organization definition
+(schema 1.0, an optional field):
+
+```json
+{ "id": "ship", "node_requirements": { "harnesses": ["codex"] } }
+```
+
+`harnesses` lists agent CLI ids as nodes report them in AUXP `harness.status`.
+Publishing refuses any other requirement, because Command can only check
+what nodes report. Placement uses only what each node last reported over AUXP:
+
+- **Candidates:** nodes of the run's organization that are online (heard
+  within the presence window) and have their command connection open.
+- **Eligible:** the node's heartbeat status is not `draining` or `error`, and
+  each required harness is in its `harness.status` inventory, `installed`,
+  and not `signedIn: false`. A harness that cannot tell whether it is signed
+  in is not refused. A node that reported no inventory has no harnesses.
+- **Choice:** the eligible node with the fewest `capacity.activeRuns` from its
+  heartbeat; the node id breaks ties. The same node state always gives the
+  same node.
+- **None eligible:** the run waits with a reason that names each candidate
+  and why it was refused (for example, `node-a does not report harness codex;
+  node-b is draining`). It tries again every minute, so a node that signs
+  in or finishes draining picks it up.
+- **Operator's node:** a run started with `nodeId` goes only to that node. If
+  the node does not meet the requirements, the run waits with `the selected
+  node ...` instead of moving to another node.
+
+Each agent step records the chosen node and why in `steps.<step>.placement`
+(`selected by the operator`, or for example `least busy eligible node (0
+active runs, has codex); 2 of 3 connected nodes eligible`).
 
 ## Events
 
