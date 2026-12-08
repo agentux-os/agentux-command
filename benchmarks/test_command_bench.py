@@ -28,6 +28,11 @@ class FixtureHandler(BaseHTTPRequestHandler):
             type(self).peak = max(type(self).peak, type(self).active)
             type(self).authorizations[self.path] = self.headers.get("Authorization")
         time.sleep(0.015)
+        # The request's work is done: count it as finished before answering,
+        # or the client's next request can start while this handler is still
+        # writing, and the peak would count one request twice.
+        with self.lock:
+            type(self).active -= 1
         try:
             status = 503 if self.path == "/fail" else 302 if self.path == "/redirect" else 200
             self.send_response(status)
@@ -37,9 +42,6 @@ class FixtureHandler(BaseHTTPRequestHandler):
             self.wfile.write(b"ok")
         except OSError:
             pass  # the timeout test intentionally closes its client socket
-        finally:
-            with self.lock:
-                type(self).active -= 1
 
     def log_message(self, *_args):
         pass

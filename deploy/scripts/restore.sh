@@ -27,10 +27,11 @@ fi
 # changes. (pg_restore --clean cannot drop the event log's partitions'
 # inherited keys, so it fails on a database that has them.) The dump is
 # turned into SQL first, so a damaged dump changes nothing either.
-"$engine" exec -i -e PGDATABASE="$database" -e PGUSER="$user" "$container" sh -euc '
+"$engine" exec -i "$container" sh -euc '
+    export PGDATABASE=$1 PGUSER=$2
     sql=$(mktemp)
     trap "rm -f \"\$sql\"" EXIT
     { echo "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"
       pg_restore --no-owner --file=-; } >"$sql"
-    psql --quiet --no-psqlrc --single-transaction -v ON_ERROR_STOP=1 --file="$sql" >/dev/null' <"$dump"
+    psql --quiet --no-psqlrc --single-transaction -v ON_ERROR_STOP=1 --file="$sql" >/dev/null' restore "$database" "$user" <"$dump"
 echo "restored $dump into $database; start Command and run: agentux-command check"
