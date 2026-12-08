@@ -23,6 +23,14 @@ if [ -f "$dump.sha256" ]; then
 else
     echo "restore.sh: no $dump.sha256; the dump's integrity is not checked" >&2
 fi
-"$engine" exec -i "$container" pg_restore --username "$user" --dbname "$database" \
-    --clean --if-exists --no-owner --exit-on-error --single-transaction <"$dump"
+# One transaction: the schema is emptied and the dump applied, or nothing
+# changes. (pg_restore --clean cannot drop the event log's partitions'
+# inherited keys, so it fails on a database that has them.) The dump is
+# turned into SQL first, so a damaged dump changes nothing either.
+"$engine" exec -i -e PGDATABASE="$database" -e PGUSER="$user" "$container" sh -euc '
+    sql=$(mktemp)
+    trap "rm -f \"\$sql\"" EXIT
+    { echo "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;"
+      pg_restore --no-owner --file=-; } >"$sql"
+    psql --quiet --no-psqlrc --single-transaction -v ON_ERROR_STOP=1 --file="$sql" >/dev/null' <"$dump"
 echo "restored $dump into $database; start Command and run: agentux-command check"

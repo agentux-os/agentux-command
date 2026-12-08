@@ -1,0 +1,23 @@
+# A real AgentUX node for staging qualification (command#54): the released
+# agentux-core RPM (agentuxd, aux and agentux-gateway, as an AgentUX OS
+# machine installs them) on Fedora 44, the release's target. Its agents are
+# Core's scripted ones (--fake-agents): no model credentials, nothing billed.
+FROM registry.fedoraproject.org/fedora:44
+ARG CORE_VERSION
+RUN test -n "$CORE_VERSION" \
+ && base="https://github.com/agentux-os/agentux-core/releases/download/v$CORE_VERSION" \
+ && curl -fsSL -o /tmp/RPM-GPG-KEY-agentux "$base/RPM-GPG-KEY-agentux" \
+ && rpm --import /tmp/RPM-GPG-KEY-agentux \
+ && curl -fsSL -o /tmp/agentux.rpm "$base/agentux-$CORE_VERSION-1.fc44.$(uname -m).rpm" \
+ && rpm --checksig /tmp/agentux.rpm | grep -q "signatures OK" \
+ && dnf install -y --setopt=install_weak_deps=False /tmp/agentux.rpm git python3 \
+ && dnf clean all && rm -f /tmp/agentux.rpm /tmp/RPM-GPG-KEY-agentux \
+ && useradd --create-home dev
+# Command may start runs here; everything else keeps the default policy.
+RUN mkdir -p /etc/agentux && printf 'commands:\n  run.start: allow\n' > /etc/agentux/node-policy.yaml
+COPY entry.sh /usr/local/bin/agentux-node-entry
+USER dev
+WORKDIR /home/dev
+# The node's identity, outbox and runs survive a container restart.
+VOLUME /home/dev
+ENTRYPOINT ["/usr/local/bin/agentux-node-entry"]

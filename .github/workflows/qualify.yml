@@ -1,0 +1,114 @@
+name: Staging qualification
+
+# Qualifies each published Command image the way it is deployed
+# (qualification/README.md): the bundle, a real AgentUX node from the latest
+# agentux-core release, missions and injected faults. It runs after the
+# image workflow publishes :main or a release, and by hand for any image.
+# A release tag's results are attached to its GitHub release. A release is
+# qualified for production only with a passing qualification.json there.
+
+on:
+  workflow_run:
+    workflows: [Command image]
+    types: [completed]
+  # A change to the qualification or the bundle qualifies :main with it.
+  pull_request:
+    paths: ['qualification/**', 'deploy/**', '.github/workflows/qualify.yml']
+  workflow_dispatch:
+    inputs:
+      image:
+        description: Command image to qualify
+        required: true
+        default: ghcr.io/agentux-os/agentux-command:main
+      previous_image:
+        description: Image to upgrade from (empty for none)
+        required: false
+      core_version:
+        description: agentux-core release for the node (empty for the latest)
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: qualify-${{ github.event.workflow_run.head_branch || github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      github.event_name == 'pull_request' ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      pull-requests: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      IMAGE_REPO: ghcr.io/agentux-os/agentux-command
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.sha }}
+      - name: What to qualify
+        id: what
+        env:
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          INPUT_IMAGE: ${{ inputs.image }}
+          INPUT_PREVIOUS: ${{ inputs.previous_image }}
+          INPUT_CORE: ${{ inputs.core_version }}
+        run: |
+          release=""
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            image=$INPUT_IMAGE previous=$INPUT_PREVIOUS
+          elif [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+            image="$IMAGE_REPO:main"
+            last=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --json tagName -q '.[0].tagName')
+            previous=${last:+$IMAGE_REPO:${last#v}}
+          elif [[ $HEAD_BRANCH =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            image="$IMAGE_REPO:${HEAD_BRANCH#v}" release=$HEAD_BRANCH
+            last=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --json tagName -q '.[].tagName' | grep -vx "$HEAD_BRANCH" | head -1)
+            previous=${last:+$IMAGE_REPO:${last#v}}
+          else
+            image="$IMAGE_REPO:sha-${HEAD_SHA::12}"
+            last=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --json tagName -q '.[0].tagName')
+            previous=${last:+$IMAGE_REPO:${last#v}}
+          fi
+          {
+            echo "image=$image"
+            echo "previous=$previous"
+            echo "core=$INPUT_CORE"
+            echo "release=$release"
+          } >> "$GITHUB_OUTPUT"
+          echo "qualifying $image (from ${previous:-nothing})"
+      - name: Qualify
+        env:
+          IMAGE: ${{ steps.what.outputs.image }}
+          PREVIOUS: ${{ steps.what.outputs.previous }}
+          CORE: ${{ steps.what.outputs.core }}
+        run: |
+          args=(--image "$IMAGE" --out "$RUNNER_TEMP/qualification")
+          [ -z "$PREVIOUS" ] || args+=(--previous-image "$PREVIOUS")
+          [ -z "$CORE" ] || args+=(--core-version "$CORE")
+          bash qualification/staging.sh "${args[@]}"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qualification
+          path: ${{ runner.temp }}/qualification/results
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Attach the results to the release
+        if: always() && steps.what.outputs.release != ''
+        env:
+          RELEASE: ${{ steps.what.outputs.release }}
+        run: |
+          results="$RUNNER_TEMP/qualification/results"
+          [ -f "$results/qualification.json" ] || { echo "::error::no qualification results"; exit 1; }
+          tar -czf "$RUNNER_TEMP/qualification-logs.tar.gz" -C "$results" logs
+          gh release upload "$RELEASE" "$results/qualification.json" "$RUNNER_TEMP/qualification-logs.tar.gz" --clobber -R "$GITHUB_REPOSITORY"

@@ -260,8 +260,11 @@ systemctl start agentux-command
 podman exec agentux-command agentux-command check
 ```
 
-The restore runs in one transaction (all or nothing) after checking the
-dump's sha256. `agentux-command check` rebuilds every organization's Office
+The restore checks the dump's sha256, then runs in one transaction (all or
+nothing): it empties the database's `public` schema and loads the dump, so it
+works over a database that is in use as well as over a new one. Staging
+qualification restores over a running deployment, and the CI drill restores
+into a new one. `agentux-command check` rebuilds every organization's Office
 projection from its event log, compares it with the stored one, and prints
 what the database holds (migration, organizations, events, definitions,
 runs, nodes, tokens). It exits non-zero on a mismatch. To restore onto a
