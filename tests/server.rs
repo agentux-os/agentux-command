@@ -38,6 +38,7 @@ async fn in_memory_command_omits_replay_capability_and_rejects_event_identity_co
         "execution.activity.v1",
         "node.event_replay.v1",
         "node.snapshot_checkpoint.v1",
+        "artifact.lifecycle.v1",
         "run.start"
     ]);
     let (status, response) = call(&app, "POST", "/v1/protocol/messages", "", Some(hello)).await;

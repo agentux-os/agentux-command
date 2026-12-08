@@ -237,6 +237,28 @@ impl Hub {
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Response, SendError> {
+        self.send_with(node_id, method, params, true).await
+    }
+
+    /// Like [`Self::send`], for answers too large or too transient to keep
+    /// (artifact chunks): nothing is remembered, so a resend of the same
+    /// commandId asks the node again.
+    pub async fn send_uncached(
+        &self,
+        node_id: &str,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> Result<Response, SendError> {
+        self.send_with(node_id, method, params, false).await
+    }
+
+    async fn send_with(
+        &self,
+        node_id: &str,
+        method: &str,
+        params: Map<String, Value>,
+        remember: bool,
+    ) -> Result<Response, SendError> {
         let command_id = params
             .get("commandId")
             .and_then(Value::as_str)
@@ -245,7 +267,9 @@ impl Hub {
             .to_string();
         let conn = {
             let state = lock(&self.state);
-            if let Some(answer) = state.answers.get(node_id).and_then(|a| a.get(&command_id)) {
+            if remember
+                && let Some(answer) = state.answers.get(node_id).and_then(|a| a.get(&command_id))
+            {
                 return Ok(answer.clone());
             }
             state
@@ -273,6 +297,9 @@ impl Hub {
         }
         let _forget = Forget(&conn, &command_id);
         let answer = rx.await.map_err(|_| SendError::Disconnected)?;
+        if !remember {
+            return Ok(answer);
+        }
 
         let mut state = lock(&self.state);
         let answers = state.answers.entry(node_id.to_string()).or_default();
