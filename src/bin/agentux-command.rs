@@ -178,6 +178,20 @@ async fn run() -> Result<(), String> {
         )?))
     };
     handler = handler.deliver_events(sink);
+    // Organizations' notification channels: their secrets (webhook URLs,
+    // SMTP settings) are files here, read at each send.
+    let secrets = env("AGENTUX_COMMAND_CHANNEL_SECRETS_DIR");
+    if !secrets.is_empty() && !std::path::Path::new(&secrets).is_dir() {
+        return Err(format!(
+            "AGENTUX_COMMAND_CHANNEL_SECRETS_DIR {secrets} is not a directory"
+        ));
+    }
+    if public_url.is_empty() {
+        eprintln!("notifications carry no approval links: AGENTUX_COMMAND_PUBLIC_URL is not set");
+    }
+    handler = handler.notify_through(Arc::new(agentux_command::notify::channels::Channels::new(
+        (!secrets.is_empty()).then(|| std::path::PathBuf::from(&secrets)),
+    )));
     eprintln!("agentux-command instance {}", handler.instance_id());
 
     let listener = tokio::net::TcpListener::bind(&address)

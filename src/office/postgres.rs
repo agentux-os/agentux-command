@@ -239,6 +239,7 @@ pub async fn append_event(
     .map_err(storage("advance office event cursor"))?;
     apply_projection_event(&mut projection, &event)?;
     fold_aggregates(tx, &event).await?;
+    crate::notify::worker::enqueue(tx, &event).await?;
     if event.event_type == "approval.requested" {
         let approval = event.data.clone().unwrap_or(Value::Null);
         let approval_id = approval
@@ -981,9 +982,7 @@ impl OfficeRepository for PostgresStore {
             correlation_id,
             actor: request.actor.clone(),
             definition_version: projection.definition_version.clone(),
-            data: Some(
-                json!({"approvalId": approval_id, "decision": request.decision, "reason": request.reason, "idempotencyKey": request.idempotency_key}),
-            ),
+            data: Some(super::resolution_data(approval_id, &request)),
             ..Event::default()
         };
         apply_projection_event(&mut projection, &resolution)?;
@@ -1002,6 +1001,9 @@ impl OfficeRepository for PostgresStore {
         .map_err(storage("advance approval event cursor"))?;
         if let Some(object) = approval.as_object_mut() {
             object.insert("status".into(), Value::String(request.decision.clone()));
+            if let Some(channel) = &request.channel {
+                object.insert("decidedThrough".into(), channel.clone());
+            }
         }
         tx.execute(
             "UPDATE office_approval_state SET payload=$3 WHERE organization_id=$1 AND approval_id=$2",

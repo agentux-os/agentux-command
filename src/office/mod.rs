@@ -622,6 +622,20 @@ pub struct ResolutionRequest {
     /// Who decides: set by the server from the caller, never from the body.
     #[serde(skip)]
     pub actor: Option<Value>,
+    /// Where the decision was made (`{"kind": "slack", "id": "ops"}`, or
+    /// `{"kind": "command"}` for Office, the console and the API): set by
+    /// the server, never from the body.
+    #[serde(skip)]
+    pub channel: Option<Value>,
+}
+
+/// The data of an `approval.resolved` event.
+pub(crate) fn resolution_data(approval_id: &str, request: &ResolutionRequest) -> Value {
+    let mut data = json!({"approvalId": approval_id, "decision": request.decision, "reason": request.reason, "idempotencyKey": request.idempotency_key});
+    if let Some(channel) = &request.channel {
+        data["decidedThrough"] = channel.clone();
+    }
+    data
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1206,9 +1220,7 @@ impl OfficeRepository for Store {
                 run_id
             },
             actor: request.actor.clone(),
-            data: Some(
-                json!({"approvalId": approval_id, "decision": request.decision, "reason": request.reason, "idempotencyKey": request.idempotency_key}),
-            ),
+            data: Some(resolution_data(approval_id, &request)),
             ..Event::default()
         };
         self.apply_event(resolution).await?;
@@ -1523,6 +1535,9 @@ pub(crate) fn apply_projection_event(
                     "status".into(),
                     resolution.get("decision").cloned().unwrap_or(Value::Null),
                 );
+                if let Some(channel) = resolution.get("decidedThrough") {
+                    approval.insert("decidedThrough".into(), channel.clone());
+                }
             }
         }
     }

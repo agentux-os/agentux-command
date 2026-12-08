@@ -74,6 +74,10 @@ const FILES: &[(&str, &str)] = &[
         "017_office_aggregates.sql",
         include_str!("../../migrations/017_office_aggregates.sql"),
     ),
+    (
+        "018_notification_channels.sql",
+        include_str!("../../migrations/018_notification_channels.sql"),
+    ),
 ];
 
 /// The migration whose tables are folded from the retained event log.
@@ -171,7 +175,9 @@ mod tests {
     fn versions_are_ordered_and_start_at_one() {
         assert_eq!(
             migration_versions(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
+            vec![
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18
+            ]
         );
     }
 
