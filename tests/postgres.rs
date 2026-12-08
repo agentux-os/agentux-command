@@ -2191,3 +2191,81 @@ async fn artifact_lifecycle_needs_its_basis_and_downloads_verified_revisions() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn catalog_assignments_and_deliveries_live_in_the_database() {
+    use agentux_command::catalogs::{self, Assignment, Store};
+    use agentux_command::definitions::Actor;
+    let Some((_, pool, ..)) = store().await else {
+        return;
+    };
+    let store = catalogs::Postgres::new(pool.clone());
+    let now = chrono::Utc::now();
+    let ana = Actor::of("oidc:ana");
+    assert!(store.current("acme").await.unwrap().is_none());
+    let section = json!({"node_policy": {"commands": {"run.start": "confirm"}}});
+    let first = store
+        .assign(Assignment::of(
+            "acme",
+            2,
+            section.clone(),
+            "published",
+            &ana,
+            now,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first.assignment, 1);
+    let other = store
+        .assign(Assignment::of("beta", 1, json!({}), "published", &ana, now))
+        .await
+        .unwrap();
+    assert_eq!(other.assignment, 1, "numbered per organization");
+    let back = store
+        .assign(Assignment::of("acme", 1, json!({}), "rollback", &ana, now))
+        .await
+        .unwrap();
+    assert_eq!(back.assignment, 2);
+    let current = store.current("acme").await.unwrap().unwrap();
+    assert_eq!(current, back);
+    assert_eq!(current.content, catalogs::bundle("acme", 1, &json!({})));
+
+    assert_eq!(store.begin("n1", &first, "c1", 0, now).await.unwrap(), 1);
+    assert_eq!(store.begin("n1", &current, "c2", 7, now).await.unwrap(), 8);
+    assert_eq!(store.begin("n1", &current, "c3", 0, now).await.unwrap(), 9);
+    assert!(
+        store
+            .finish("acme", "n1", "c2", "applied", json!([]), None, now)
+            .await
+            .unwrap()
+            .is_none(),
+        "an answer to a replaced delivery changes nothing"
+    );
+    let failed = store
+        .finish(
+            "acme",
+            "n1",
+            "c3",
+            "failed",
+            json!([]),
+            Some(json!({"code": "catalog_unavailable", "retryable": true})),
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(failed.apply_revision, 9);
+    assert_eq!(failed.catalog_version, 1);
+    assert_eq!(
+        store
+            .delivery("acme", "n1")
+            .await
+            .unwrap()
+            .unwrap()
+            .error
+            .unwrap()["code"],
+        "catalog_unavailable"
+    );
+    assert_eq!(store.deliveries("acme").await.unwrap().len(), 1);
+    assert!(store.deliveries("beta").await.unwrap().is_empty());
+}

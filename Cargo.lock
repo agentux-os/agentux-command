@@ -80,7 +80,7 @@ dependencies = [
  "agentux-store",
  "agentuxd",
  "async-trait",
- "auxp",
+ "auxp 0.1.0 (git+https://github.com/agentux-os/agentux-protocol?rev=efbd2391238543e5a8b998f0a2bc699da687e730)",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -137,7 +137,7 @@ source = "git+https://github.com/agentux-os/agentux-core?rev=76a84767a8287a5470e
 dependencies = [
  "agentux-api",
  "agentux-config",
- "auxp",
+ "auxp 0.1.0 (git+https://github.com/agentux-os/agentux-protocol?rev=525d85ef0b4d7441407b3e4ae83da5d948e62661)",
  "futures-util",
  "jiff 1.1.0",
  "reqwest",
@@ -341,6 +341,17 @@ dependencies = [
  "jiff 0.2.38",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "auxp"
+version = "0.1.0"
+source = "git+https://github.com/agentux-os/agentux-protocol?rev=efbd2391238543e5a8b998f0a2bc699da687e730#efbd2391238543e5a8b998f0a2bc699da687e730"
+dependencies = [
+ "jiff 0.2.38",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
 ]
 
 [[package]]
