@@ -150,6 +150,13 @@ impl OfficeRepository for Failing {
     ) -> Result<Vec<office::Logged>, office::Error> {
         Err(office::Error::Storage("database unavailable".into()))
     }
+    async fn aggregate_facts(
+        &self,
+        _: &str,
+        _: &office::aggregates::Query,
+    ) -> Result<office::aggregates::Facts, office::Error> {
+        Err(office::Error::Storage("database unavailable".into()))
+    }
     async fn resolve_approval(
         &self,
         _: &str,

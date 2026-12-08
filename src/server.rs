@@ -399,6 +399,10 @@ impl Handler {
             .route("/v1/organizations/{org}/audit/export", get(export_audit))
             .route("/v1/organizations/{org}/events", get(organization_events))
             .route(
+                "/v1/organizations/{org}/aggregates",
+                get(organization_aggregates),
+            )
+            .route(
                 "/v1/organizations/{org}/runs/{run}/activity",
                 get(run_activity),
             )
@@ -2875,6 +2879,51 @@ async fn organization_audit(
             json!({"organizationId": org, "entries": entries}),
         ),
         Err(e) => definition_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AggregatesQuery {
+    #[serde(default)]
+    from: Option<String>,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    group_by: Option<String>,
+    #[serde(default)]
+    bucket: Option<String>,
+}
+
+/// Cost and incident totals of an organization over a window
+/// (`office-aggregates.v1`, docs/aggregates.md).
+async fn organization_aggregates(
+    State(s): AppState,
+    Path(org): Path<String>,
+    Query(query): Query<AggregatesQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(denied) = operator_in(&s, &headers, &org, auth::ORGANIZATION_READ).await {
+        return *denied;
+    }
+    let now = Utc::now();
+    let window = match office::aggregates::Query::new(
+        query.from.as_deref().filter(|v| !v.is_empty()),
+        query.to.as_deref().filter(|v| !v.is_empty()),
+        query.group_by.as_deref().filter(|v| !v.is_empty()),
+        query.bucket.as_deref().filter(|v| !v.is_empty()),
+        now,
+    ) {
+        Ok(window) => window,
+        Err(e) => return error(StatusCode::BAD_REQUEST, &e.to_string()),
+    };
+    match s.office.aggregate_facts(&org, &window).await {
+        Ok(facts) => reply(
+            StatusCode::OK,
+            serde_json::to_value(office::aggregates::report(&org, &window, facts, now))
+                .unwrap_or_default(),
+        ),
+        Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "aggregates unavailable"),
     }
 }
 

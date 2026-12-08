@@ -11,6 +11,7 @@ use sha2::Digest;
 
 use crate::now_rfc3339;
 
+pub mod aggregates;
 mod growth;
 mod migrations;
 mod postgres;
@@ -100,6 +101,12 @@ pub trait OfficeRepository: Send + Sync {
     }
     /// Part of an organization's event log, oldest first.
     async fn events(&self, organization_id: &str, replay: &Replay) -> Result<Vec<Logged>, Error>;
+    /// The cost and incident facts of an organization for a report's window.
+    async fn aggregate_facts(
+        &self,
+        organization_id: &str,
+        query: &aggregates::Query,
+    ) -> Result<aggregates::Facts, Error>;
     async fn resolve_approval(
         &self,
         approval_id: &str,
@@ -693,6 +700,7 @@ struct MemoryState {
     checkpoints: HashMap<(String, String), MemoryCheckpoint>,
     checkpoint_entries: HashMap<(String, String, String), CheckpointEntry>,
     checkpoint_gaps: Vec<(String, String, i64, i64)>,
+    aggregates: aggregates::Folded,
 }
 
 fn objects(value: Value) -> Vec<Object> {
@@ -772,6 +780,7 @@ impl Store {
                 checkpoints: HashMap::new(),
                 checkpoint_entries: HashMap::new(),
                 checkpoint_gaps: Vec::new(),
+                aggregates: aggregates::Folded::default(),
             }),
         }
     }
@@ -1114,6 +1123,44 @@ impl OfficeRepository for Store {
         })
     }
 
+    async fn aggregate_facts(
+        &self,
+        organization_id: &str,
+        _query: &aggregates::Query,
+    ) -> Result<aggregates::Facts, Error> {
+        // The memory store is for development: it hands over every fact,
+        // and the report keeps those of the window.
+        let state = self.lock();
+        Ok(aggregates::Facts {
+            runs: state
+                .aggregates
+                .runs
+                .iter()
+                .filter(|((org, _, _), _)| org == organization_id)
+                .map(|(_, fact)| fact.clone())
+                .collect(),
+            incidents: state
+                .aggregates
+                .incidents
+                .iter()
+                .filter(|((org, _), _)| org == organization_id)
+                .map(|(_, incident)| incident.clone())
+                .collect(),
+            last_event_received_at: state
+                .log
+                .iter()
+                .rev()
+                .find(|logged| logged.event.organization_id == organization_id)
+                .map(|logged| logged.event.received_at.clone()),
+            nodes_with_history_gaps: state
+                .checkpoint_gaps
+                .iter()
+                .filter(|(org, _, _, _)| org == organization_id)
+                .map(|(_, node, _, _)| node.clone())
+                .collect(),
+        })
+    }
+
     async fn events(&self, organization_id: &str, replay: &Replay) -> Result<Vec<Logged>, Error> {
         Ok(self
             .lock()
@@ -1221,6 +1268,7 @@ fn apply_memory_event(state: &mut MemoryState, mut event: Event) -> Result<(), E
             .approvals
             .insert((event.organization_id.clone(), id.into()), decision.into());
     }
+    state.aggregates.fold(&event);
     state
         .projections
         .insert(event.organization_id.clone(), projection);
