@@ -324,6 +324,55 @@ impl NodeCheckpoint {
     }
 }
 
+impl NodeCheckpoint {
+    /// The strict artifact profile of `artifact.lifecycle.v1` (Protocol
+    /// ADR 0020): every live artifact names its run, its exact revision,
+    /// media type and length, and the URI of that revision on this node.
+    pub fn require_artifact_lifecycle_profile(&self) -> Result<(), Error> {
+        for entry in &self.entries {
+            if entry.projection != CheckpointProjection::Artifact {
+                continue;
+            }
+            let Some(state) = entry.state.as_ref().and_then(Value::as_object) else {
+                continue;
+            };
+            let text = |key: &str| {
+                state
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .filter(|value| !value.is_empty())
+            };
+            let complete = match (text("artifactId"), text("revision")) {
+                (Some(artifact_id), Some(revision)) => {
+                    text("runId").is_some_and(|run| run.chars().count() <= 128)
+                        && artifact_id.chars().count() <= 128
+                        && revision.len() == 64
+                        && revision
+                            .bytes()
+                            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                        && text("mediaType").is_some_and(|media| media.chars().count() <= 127)
+                        && state
+                            .get("byteLength")
+                            .and_then(Value::as_u64)
+                            .is_some_and(|length| length <= 25 * 1024 * 1024)
+                        && text("uri")
+                            == Some(
+                                format!("artifact://{}/{artifact_id}/{revision}", self.node_id)
+                                    .as_str(),
+                            )
+                }
+                _ => false,
+            };
+            if !complete {
+                return Err(Error::Invalid(
+                    "artifact checkpoint state is incomplete for artifact.lifecycle.v1".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointReceipt {
     pub contiguous_sequence: i64,
@@ -1523,6 +1572,49 @@ pub(crate) fn apply_projection_event(
         }
         upsert(&mut projection.artifacts, artifact);
     }
+    // Typed artifact activity (Protocol ADR 0020): a revision becomes the
+    // artifact's current one, or the artifact is removed.
+    if event.event_type == "execution.activity" {
+        let activity = data().get("activity").cloned().unwrap_or_default();
+        match activity.get("type").and_then(Value::as_str) {
+            Some("artifact_available") => {
+                for reference in activity
+                    .get("artifacts")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                {
+                    let mut artifact = Object::new();
+                    for key in ["artifactId", "sha256", "mediaType", "byteLength", "uri"] {
+                        if let Some(value) = reference.get(key) {
+                            artifact.insert(key.into(), value.clone());
+                        }
+                    }
+                    let Some(id) = artifact.get("artifactId").cloned() else {
+                        continue;
+                    };
+                    artifact.insert("id".into(), id);
+                    for key in ["agentId", "roleId", "summary"] {
+                        if let Some(value) = activity.get(key) {
+                            artifact.insert(key.into(), value.clone());
+                        }
+                    }
+                    artifact.insert("nodeId".into(), Value::String(event.node_id.clone()));
+                    artifact.insert("runId".into(), Value::String(event.run_id.clone()));
+                    upsert(&mut projection.artifacts, artifact);
+                }
+            }
+            Some("artifact_removed") => {
+                let id = activity.get("artifactId");
+                projection.artifacts.retain(|artifact| {
+                    artifact.get("id") != id
+                        || artifact.get("nodeId").and_then(Value::as_str)
+                            != Some(event.node_id.as_str())
+                });
+            }
+            _ => {}
+        }
+    }
     if event.event_type == "approval.resolved" {
         let Value::Object(resolution) = data() else {
             return Err(Error::Invalid(
@@ -1688,6 +1780,132 @@ mod tests {
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
         from_node_event(method, &params).unwrap()
+    }
+
+    #[tokio::test]
+    async fn typed_artifact_activity_updates_and_removes_the_artifact() {
+        let store = Store::new();
+        let sha = |c: char| c.to_string().repeat(64);
+        let activity = |kind: Value| {
+            let mut activity = json!({
+                "schemaVersion": "v1", "activityId": "a", "missionId": "m1",
+                "runId": "command-run-1", "agentId": "agent-1", "roleId": "implementer",
+                "summary": "Artifact Report is available",
+            });
+            activity
+                .as_object_mut()
+                .unwrap()
+                .extend(kind.as_object().unwrap().clone());
+            json!({ "activity": activity })
+        };
+        let available = |revision: &str| {
+            activity(json!({"type": "artifact_available", "artifacts": [{
+                "artifactId": "art-1", "mediaType": "text/markdown", "byteLength": 7,
+                "sha256": revision, "uri": format!("artifact://node-1/art-1/{revision}"),
+            }]}))
+        };
+        store
+            .apply_event(node_event("execution.activity", 1, available(&sha('a'))))
+            .await
+            .unwrap();
+        store
+            .apply_event(node_event("execution.activity", 2, available(&sha('b'))))
+            .await
+            .unwrap();
+        let p = store.get_projection("acme").await.unwrap().unwrap();
+        assert_eq!(p.artifacts.len(), 1, "an update keeps the artifact");
+        let artifact = &p.artifacts[0];
+        assert_eq!(artifact["id"], "art-1");
+        assert_eq!(artifact["sha256"], sha('b'));
+        assert_eq!(
+            artifact["uri"],
+            format!("artifact://node-1/art-1/{}", sha('b'))
+        );
+        assert_eq!(artifact["runId"], "command-run-1");
+        assert_eq!(artifact["nodeId"], "node-1");
+        assert_eq!(artifact["agentId"], "agent-1");
+
+        store
+            .apply_event(node_event(
+                "execution.activity",
+                3,
+                activity(json!({"type": "artifact_removed", "artifactId": "art-1",
+                    "summary": "Artifact removed"})),
+            ))
+            .await
+            .unwrap();
+        let p = store.get_projection("acme").await.unwrap().unwrap();
+        assert!(p.artifacts.is_empty(), "{:?}", p.artifacts);
+    }
+
+    #[test]
+    fn the_artifact_lifecycle_checkpoint_profile_requires_the_exact_revision() {
+        let revision = "c".repeat(64);
+        let entry = |state: Value| CheckpointEntry {
+            projection: CheckpointProjection::Artifact,
+            entry_id: "artifact:art-1".into(),
+            state: Some(state),
+            removed_at_sequence: None,
+            run_id: Some("run-1".into()),
+        };
+        let complete = json!({
+            "artifactId": "art-1", "organizationId": "acme", "runId": "run-1",
+            "revision": revision, "mediaType": "text/plain", "byteLength": 3,
+            "uri": format!("artifact://node-1/art-1/{revision}"),
+            "currentState": {"artifactId": "art-1", "revision": revision},
+        });
+        let checkpoint = |state: Value| {
+            NodeCheckpoint::from_validated_pages(
+                "acme".into(),
+                "node-1".into(),
+                "cp-1".into(),
+                "snap-1".into(),
+                0,
+                4,
+                vec![entry(state)],
+            )
+            .unwrap()
+        };
+        checkpoint(complete.clone())
+            .require_artifact_lifecycle_profile()
+            .unwrap();
+        let mut tombstone = entry(complete.clone());
+        tombstone.state = None;
+        tombstone.removed_at_sequence = Some(3);
+        NodeCheckpoint::from_validated_pages(
+            "acme".into(),
+            "node-1".into(),
+            "cp-2".into(),
+            "snap-2".into(),
+            0,
+            4,
+            vec![tombstone],
+        )
+        .unwrap()
+        .require_artifact_lifecycle_profile()
+        .unwrap();
+
+        for (field, value) in [
+            ("runId", Value::Null),
+            ("revision", json!("C".repeat(64))),
+            ("mediaType", Value::Null),
+            ("byteLength", json!(25 * 1024 * 1024 + 1)),
+            ("uri", json!(format!("artifact://node-2/art-1/{revision}"))),
+            ("uri", json!("https://example.com/report")),
+        ] {
+            let mut state = complete.clone();
+            if value.is_null() {
+                state.as_object_mut().unwrap().remove(field);
+            } else {
+                state[field] = value.clone();
+            }
+            assert!(
+                checkpoint(state)
+                    .require_artifact_lifecycle_profile()
+                    .is_err(),
+                "{field}: {value}"
+            );
+        }
     }
 
     #[tokio::test]

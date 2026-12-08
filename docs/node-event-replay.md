@@ -105,3 +105,38 @@ a node still requires operator intervention.
 Nodes built before AUXP defined heartbeat states (agentux-core through
 76a8476) send `node.heartbeat` with `status: "online"`. Command reads it as
 `ready`, the state it meant, so those nodes stay connected.
+
+## Artifact lifecycle
+
+Command accepts `artifact.lifecycle.v1` (AUXP ADR 0020) only with PostgreSQL and
+only together with `execution.activity.v1`, `node.event_replay.v1` and
+`node.snapshot_checkpoint.v1`, as the protocol requires.
+
+- **Activities:** every `execution.activity` passes
+  `auxp::validate_with_capabilities`. An `artifact_removed` from a node that
+  did not negotiate the whole lifecycle is refused and not recorded. Under the
+  capability, each `artifact_available` reference must name its exact revision
+  on the sending node, as `artifact://<nodeId>/<artifactId>/<sha256>`. The
+  Office projection keeps one entry per artifact with its current revision,
+  replaced by an update and taken away by a removal.
+- **Checkpoints:** with the capability, every live artifact in a checkpoint must
+  carry `runId`, `revision`, `mediaType`, `byteLength` and its exact `uri` on
+  that node (`require_artifact_lifecycle_profile`). Otherwise the checkpoint
+  is invalid and the cursor does not move.
+- **Downloads:**
+  `GET /v1/organizations/{org}/nodes/{node}/artifacts/{artifactId}/{sha256}`
+  (`organization.read`) reads the revision from its node with `artifact.get`,
+  256 KiB at a time over the command connection. Every chunk is checked
+  against the identity, digest and offset that were asked for. The assembled
+  bytes are checked against the declared length and the SHA-256 before
+  anything is returned. Chunk answers are not kept in the command answer
+  cache. The response is an attachment (`application/octet-stream`,
+  `X-Content-Type-Options: nosniff`) with the artifact's media type in
+  `X-Artifact-Media-Type`.
+  - **Responses:**
+    - `409`: the node did not negotiate the lifecycle;
+    - `503`: the node is not connected;
+    - `404`: the node does not have the revision;
+    - `410`: its retention ended;
+    - `502`: the node sent invalid or mismatching bytes.
+  - The generic `/v1/nodes/{node}/commands` route refuses `artifact.get`.

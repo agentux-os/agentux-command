@@ -45,7 +45,13 @@ const SUPPORTED_NODE_CAPABILITIES: &[&str] = &[
     "execution.activity.v1",
     EVENT_REPLAY_CAPABILITY,
     SNAPSHOT_CHECKPOINT_CAPABILITY,
+    ARTIFACT_LIFECYCLE_CAPABILITY,
 ];
+/// Protocol ADR 0020: accepted only with execution activity, event replay
+/// and snapshot checkpoints.
+const ARTIFACT_LIFECYCLE_CAPABILITY: &str = "artifact.lifecycle.v1";
+/// The most bytes one `artifact.get` chunk asks for (Protocol ADR 0020).
+const ARTIFACT_CHUNK_BYTES: u64 = 256 * 1024;
 const EVENT_REPLAY_CAPABILITY: &str = "node.event_replay.v1";
 /// Depends on [`EVENT_REPLAY_CAPABILITY`]: accepted only with it.
 const SNAPSHOT_CHECKPOINT_CAPABILITY: &str = "node.snapshot_checkpoint.v1";
@@ -55,7 +61,8 @@ fn negotiate_node_capabilities(offered: &[String], durable_node_store: bool) -> 
         .iter()
         .filter(|supported| {
             let durable_only = **supported == EVENT_REPLAY_CAPABILITY
-                || **supported == SNAPSHOT_CHECKPOINT_CAPABILITY;
+                || **supported == SNAPSHOT_CHECKPOINT_CAPABILITY
+                || **supported == ARTIFACT_LIFECYCLE_CAPABILITY;
             (durable_node_store || !durable_only)
                 && offered.iter().any(|capability| capability == **supported)
         })
@@ -63,6 +70,17 @@ fn negotiate_node_capabilities(offered: &[String], durable_node_store: bool) -> 
         .collect();
     if !accepted.iter().any(|c| c == EVENT_REPLAY_CAPABILITY) {
         accepted.retain(|c| c != SNAPSHOT_CHECKPOINT_CAPABILITY);
+    }
+    let lifecycle_basis = [
+        "execution.activity.v1",
+        EVENT_REPLAY_CAPABILITY,
+        SNAPSHOT_CHECKPOINT_CAPABILITY,
+    ];
+    if !lifecycle_basis
+        .iter()
+        .all(|needed| accepted.iter().any(|c| c == needed))
+    {
+        accepted.retain(|c| c != ARTIFACT_LIFECYCLE_CAPABILITY);
     }
     accepted
 }
@@ -456,6 +474,10 @@ impl Handler {
                 get(list_runs).post(start_run),
             )
             .route("/v1/organizations/{org}/runs/{run}", get(get_run))
+            .route(
+                "/v1/organizations/{org}/nodes/{node}/artifacts/{artifact}/{sha256}",
+                get(download_artifact),
+            )
             .route(
                 "/v1/organizations/{org}/schedules",
                 get(list_schedules).post(create_schedule),
@@ -1124,8 +1146,30 @@ async fn accept_node_event(
         let typed: auxp::activity::Activity =
             serde_json::from_value(activity.clone()).map_err(|_| StatusCode::BAD_REQUEST)?;
         typed.validate().map_err(|_| StatusCode::BAD_REQUEST)?;
-        let normalized = serde_json::to_value(typed).map_err(|_| StatusCode::BAD_REQUEST)?;
+        let normalized = serde_json::to_value(&typed).map_err(|_| StatusCode::BAD_REQUEST)?;
         if normalized != *activity {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        // An artifact removal needs the whole artifact lifecycle negotiated,
+        // and under it a reference names an exact revision on this very node.
+        let accepted: Vec<String> = negotiated
+            .as_ref()
+            .map(|node| node.accepted_capabilities.clone())
+            .unwrap_or_default();
+        let accepted: Vec<&str> = accepted.iter().map(String::as_str).collect();
+        auxp::validate_with_capabilities(&envelope, &accepted)
+            .map_err(|_| StatusCode::BAD_REQUEST)?;
+        if accepted.contains(&ARTIFACT_LIFECYCLE_CAPABILITY)
+            && let auxp::activity::ActivityKind::ArtifactAvailable { artifacts, .. } = &typed.kind
+            && artifacts.iter().any(|reference| {
+                !is_sha256(&reference.sha256)
+                    || reference.uri
+                        != format!(
+                            "artifact://{node_id}/{}/{}",
+                            reference.artifact_id, reference.sha256
+                        )
+            })
+        {
             return Err(StatusCode::BAD_REQUEST);
         }
         validate_activity_scope(&state, organization_id, node_id, activity).await?;
@@ -1523,6 +1567,18 @@ async fn recover_node_checkpoint(
             return CheckpointOutcome::Failed;
         }
     };
+    if node_accepted(
+        state,
+        organization_id,
+        node_id,
+        ARTIFACT_LIFECYCLE_CAPABILITY,
+    ) && let Err(error) = checkpoint.require_artifact_lifecycle_profile()
+    {
+        eprintln!(
+            "agentux-command: node {node_id} snapshot {checkpoint_id} is not a valid checkpoint: {error}"
+        );
+        return CheckpointOutcome::Failed;
+    }
     if let Err(error) = state.office.apply_node_checkpoint(checkpoint).await {
         eprintln!(
             "agentux-command: cannot commit node {node_id} checkpoint {checkpoint_id}: {error}"
@@ -1984,6 +2040,12 @@ async fn command(
             "a known node command method and JSON params are required",
         );
     };
+    if request.method == "artifact.get" {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "artifact content is downloaded from /v1/organizations/{org}/nodes/{node}/artifacts/{artifact}/{sha256}",
+        );
+    }
     let mut params = request.params.unwrap_or_default();
     if params.contains_key("apiKey") || params.contains_key("providerToken") {
         return error(
@@ -3697,6 +3759,163 @@ async fn get_run(
         ),
         Err(e) => mission_error(e),
     }
+}
+
+fn is_sha256(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Downloads one exact artifact revision from the node that holds it
+/// (Protocol ADR 0020): chunk by chunk over the node's command connection,
+/// each chunk checked against what was asked, the whole checked against its
+/// length and SHA-256 before a byte is returned. Served as an attachment.
+async fn download_artifact(
+    State(s): AppState,
+    Path((org, node_id, artifact_id, sha256)): Path<(String, String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(denied) = operator_in(&s, &headers, &org, auth::ORGANIZATION_READ).await {
+        return *denied;
+    }
+    if artifact_id.is_empty() || artifact_id.chars().count() > 128 || !is_sha256(&sha256) {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "an artifact id and its lowercase SHA-256 are required",
+        );
+    }
+    if s.registry
+        .get(&node_id)
+        .filter(|node| node.organization_id == org)
+        .is_none()
+    {
+        return error(StatusCode::NOT_FOUND, "unknown node");
+    }
+    if !node_accepted(&s, &org, &node_id, ARTIFACT_LIFECYCLE_CAPABILITY) {
+        return error(
+            StatusCode::CONFLICT,
+            "the node has not negotiated artifact retrieval",
+        );
+    }
+    let (media_type, bytes) = match fetch_artifact(&s, &org, &node_id, &artifact_id, &sha256).await
+    {
+        Ok(fetched) => fetched,
+        Err(response) => return *response,
+    };
+    let file_name: String = artifact_id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        .collect();
+    let mut response = Response::new(axum::body::Body::from(bytes));
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&format!("attachment; filename=\"{file_name}\"")) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&media_type) {
+        headers.insert("x-artifact-media-type", value);
+    }
+    if let Ok(value) = HeaderValue::from_str(&sha256) {
+        headers.insert("x-artifact-sha256", value);
+    }
+    response
+}
+
+/// The bytes and media type of one artifact revision, read from its node.
+async fn fetch_artifact(
+    s: &Inner,
+    organization_id: &str,
+    node_id: &str,
+    artifact_id: &str,
+    sha256: &str,
+) -> Result<(String, Vec<u8>), Box<Response>> {
+    let mut bytes = Vec::new();
+    let mut declared: Option<(u64, String)> = None;
+    loop {
+        let offset = bytes.len() as u64;
+        let command_id = format!("artifact-{}", random_hex(12));
+        let mut params = node_command_params(s, organization_id, node_id, &command_id);
+        params.insert("artifactId".into(), json!(artifact_id));
+        params.insert("sha256".into(), json!(sha256));
+        params.insert("offset".into(), json!(offset));
+        params.insert("maxBytes".into(), json!(ARTIFACT_CHUNK_BYTES));
+        let answer = tokio::time::timeout(
+            Duration::from_secs(30),
+            s.hub.send_uncached(node_id, "artifact.get", params),
+        )
+        .await;
+        let response = match answer {
+            Ok(Ok(response)) => response,
+            Ok(Err(SendError::NotConnected)) => {
+                return Err(Box::new(error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "the node is not connected",
+                )));
+            }
+            _ => {
+                return Err(Box::new(error(
+                    StatusCode::BAD_GATEWAY,
+                    "the node did not answer the artifact request",
+                )));
+            }
+        };
+        if let Some(refused) = response.error {
+            return Err(Box::new(if refused.message.contains("gone") {
+                error(StatusCode::GONE, "the artifact revision is gone")
+            } else {
+                error(
+                    StatusCode::NOT_FOUND,
+                    "the artifact revision is not available",
+                )
+            }));
+        }
+        let invalid = || {
+            error(
+                StatusCode::BAD_GATEWAY,
+                "the node sent an invalid artifact chunk",
+            )
+        };
+        let chunk: auxp::artifact::ArtifactChunk = response
+            .result
+            .and_then(|result| serde_json::from_value(result).ok())
+            .ok_or_else(|| Box::new(invalid()))?;
+        let data = chunk
+            .validate(artifact_id, sha256, offset, ARTIFACT_CHUNK_BYTES as usize)
+            .map_err(|_| Box::new(invalid()))?;
+        match &declared {
+            None => declared = Some((chunk.byte_length, chunk.media_type.clone())),
+            Some((length, media_type))
+                if *length == chunk.byte_length && *media_type == chunk.media_type => {}
+            Some(_) => {
+                return Err(Box::new(error(
+                    StatusCode::BAD_GATEWAY,
+                    "the artifact changed while it was read",
+                )));
+            }
+        }
+        bytes.extend(data);
+        if bytes.len() as u64 >= chunk.byte_length {
+            break;
+        }
+    }
+    let (length, media_type) = declared.unwrap_or_default();
+    let digest = hex::encode(<sha2::Sha256 as sha2::Digest>::digest(&bytes));
+    if bytes.len() as u64 != length || digest != sha256 {
+        return Err(Box::new(error(
+            StatusCode::BAD_GATEWAY,
+            "the artifact bytes do not match their digest",
+        )));
+    }
+    Ok((media_type, bytes))
 }
 
 /// `pause`, `resume` (a failed run retries its step) or `cancel`.

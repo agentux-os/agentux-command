@@ -4,6 +4,7 @@ mod common;
 
 use agentux_command::auth::{ORGANIZATION_READ, TokenRequest};
 use agentux_command::missions::Store as _;
+use agentux_command::office::OfficeRepository as _;
 use agentux_command::server::Handler;
 use agentux_command::{definitions::Actor, missions, office};
 use axum::http::StatusCode;
@@ -396,4 +397,37 @@ async fn execution_activity_is_refused_until_the_node_negotiates_its_capability(
     .await;
     assert_eq!(status, StatusCode::OK, "{page}");
     assert!(page["activities"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_artifact_removal_needs_the_negotiated_artifact_lifecycle() {
+    let store = Arc::new(office::Store::new());
+    let runs = Arc::new(missions::Memory::default());
+    seed_run(&runs, "run-1", "node-1").await;
+    let app = Handler::with_office(store.clone()).with_runs(runs).router();
+    negotiate_activity(&app, "acme", "node-1").await;
+    let mut removal = activity_message("acme", "node-1", "event-1", 7, "run-1");
+    let activity = removal["params"]["activity"].as_object_mut().unwrap();
+    for key in [
+        "taskId",
+        "parentTaskId",
+        "attempt",
+        "causationId",
+        "delegationId",
+        "toolCallId",
+        "toolName",
+    ] {
+        activity.remove(key);
+    }
+    activity.insert("type".into(), json!("artifact_removed"));
+    activity.insert("artifactId".into(), json!("art-1"));
+    activity.insert("summary".into(), json!("Artifact removed"));
+
+    let (status, body) = call(&app, "POST", "/v1/protocol/messages", "", Some(removal)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let projection = store.get_projection("acme").await.unwrap();
+    assert!(
+        projection.is_none_or(|p| p.events.is_empty()),
+        "a removal without artifact.lifecycle.v1 is not recorded"
+    );
 }

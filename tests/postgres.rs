@@ -1975,3 +1975,219 @@ async fn snapshot_checkpoints_are_accepted_only_with_event_replay() {
         json!(["execution.activity.v1"])
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn artifact_lifecycle_needs_its_basis_and_downloads_verified_revisions() {
+    use axum::body::Body;
+    use axum::http::Request;
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    let Some((_, _, _, schema)) = store().await else {
+        return;
+    };
+    let app = Handler::postgres(&url_with_schema(&schema))
+        .await
+        .unwrap()
+        .with_node_tokens(parse_node_tokens("node-a=s3cret"))
+        .with_demo_tokens(true)
+        .router();
+    let hello = |capabilities: serde_json::Value| {
+        json!({
+            "jsonrpc": "2.0", "id": "hello", "method": "node.hello",
+            "params": common::params("org-a", "node-a", json!({
+                "capabilities": capabilities,
+                "agentuxVersion": "test", "supportedProtocolVersions": ["v1"]
+            }))
+        })
+    };
+    // Without checkpoints there is no artifact lifecycle.
+    let (status, response) = common::call(
+        &app,
+        "POST",
+        "/v1/protocol/messages",
+        "s3cret",
+        Some(hello(json!([
+            "execution.activity.v1",
+            "node.event_replay.v1",
+            "artifact.lifecycle.v1"
+        ]))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    assert_eq!(
+        response["result"]["acceptedCapabilities"],
+        json!(["execution.activity.v1", "node.event_replay.v1"])
+    );
+    let bytes: Vec<u8> = (0..300 * 1024).map(|i| (i % 251) as u8).collect();
+    let sha256 = hex::encode(Sha256::digest(&bytes));
+    let path = format!("/v1/organizations/org-a/nodes/node-a/artifacts/art-1/{sha256}");
+    let (status, _) = common::call(&app, "GET", &path, "demo-observer", None).await;
+    assert_eq!(status, StatusCode::CONFLICT, "not negotiated");
+
+    let (status, response) = common::call(
+        &app,
+        "POST",
+        "/v1/protocol/messages",
+        "s3cret",
+        Some(hello(json!([
+            "execution.activity.v1",
+            "node.event_replay.v1",
+            "node.snapshot_checkpoint.v1",
+            "artifact.lifecycle.v1"
+        ]))),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+    assert_eq!(
+        response["result"]["acceptedCapabilities"],
+        json!([
+            "execution.activity.v1",
+            "node.event_replay.v1",
+            "node.snapshot_checkpoint.v1",
+            "artifact.lifecycle.v1"
+        ])
+    );
+    let (status, _) = common::call(&app, "GET", &path, "", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = common::call(
+        &app,
+        "GET",
+        "/v1/organizations/org-a/nodes/node-a/artifacts/art-1/NOT-A-DIGEST",
+        "demo-observer",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(axum::serve(listener, app.clone()).into_future());
+    let mut node = FakeNode::connect(&address, "node-a").await;
+    node.resume("node-a", 0, false).await;
+
+    let download = |path: String| {
+        let app = app.clone();
+        tokio::spawn(async move {
+            let response = app
+                .oneshot(
+                    Request::get(path)
+                        .header("authorization", "Bearer demo-observer")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let status = response.status();
+            let headers = response.headers().clone();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            (status, headers, body.to_vec())
+        })
+    };
+    let base64 = |data: &[u8]| {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(data)
+    };
+    let serve = |request: &serde_json::Value, data: &[u8], length: usize, sha: &str| {
+        json!({
+            "artifactId": request["params"]["artifactId"],
+            "sha256": sha,
+            "mediaType": "text/plain",
+            "byteLength": length,
+            "offset": request["params"]["offset"],
+            "dataBase64": base64(data),
+        })
+    };
+
+    // Two chunks, assembled and verified.
+    let pending = download(path.clone());
+    let first = node.expect("artifact.get").await;
+    assert_eq!(first["params"]["offset"], 0);
+    assert_eq!(first["params"]["maxBytes"], 262_144);
+    assert_eq!(first["params"]["sha256"], sha256.as_str());
+    node.answer(
+        &first,
+        serve(&first, &bytes[..262_144], bytes.len(), &sha256),
+    )
+    .await;
+    let second = node.expect("artifact.get").await;
+    assert_eq!(second["params"]["offset"], 262_144);
+    assert_ne!(second["params"]["commandId"], first["params"]["commandId"]);
+    node.answer(
+        &second,
+        serve(&second, &bytes[262_144..], bytes.len(), &sha256),
+    )
+    .await;
+    let (status, headers, body) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body, bytes);
+    assert_eq!(headers["content-type"], "application/octet-stream");
+    assert_eq!(
+        headers["content-disposition"],
+        "attachment; filename=\"art-1\""
+    );
+    assert_eq!(headers["x-content-type-options"], "nosniff");
+    assert_eq!(headers["x-artifact-media-type"], "text/plain");
+
+    // Bytes that do not hash to the revision are never returned.
+    let tampered = vec![7u8; 10];
+    let pending = download(path.clone());
+    let request = node.expect("artifact.get").await;
+    node.answer(
+        &request,
+        serve(&request, &tampered, tampered.len(), &sha256),
+    )
+    .await;
+    let (status, _, body) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_GATEWAY);
+    assert_ne!(body, tampered);
+
+    // A chunk for another revision is refused.
+    let pending = download(path.clone());
+    let request = node.expect("artifact.get").await;
+    node.answer(
+        &request,
+        serve(&request, &bytes[..10], bytes.len(), &"d".repeat(64)),
+    )
+    .await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::BAD_GATEWAY);
+
+    // The node's answers: gone after retention, otherwise not available.
+    let pending = download(path.clone());
+    let request = node.expect("artifact.get").await;
+    node.refuse(
+        &request,
+        "the artifact revision is gone: its retention ended",
+    )
+    .await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::GONE);
+    let pending = download(path.clone());
+    let request = node.expect("artifact.get").await;
+    node.refuse(&request, "the artifact revision is not available")
+        .await;
+    assert_eq!(pending.await.unwrap().0, StatusCode::NOT_FOUND);
+
+    // The generic command route does not carry artifact content.
+    let (status, _) = common::call(
+        &app,
+        "POST",
+        "/v1/nodes/node-a/commands",
+        "demo-leader",
+        Some(json!({"method": "artifact.get", "params": {
+            "artifactId": "art-1", "sha256": sha256, "offset": 0, "maxBytes": 1
+        }})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // Another organization's operator scope does not reach this node.
+    let (status, _) = common::call(
+        &app,
+        "GET",
+        &format!("/v1/organizations/org-b/nodes/node-a/artifacts/art-1/{sha256}"),
+        "demo-observer",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
