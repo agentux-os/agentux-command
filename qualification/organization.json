@@ -1,0 +1,18 @@
+{
+  "schema_version": "1.0",
+  "organization": {"id": "acme", "name": "Staging"},
+  "areas": [{"id": "engineering", "name": "Engineering", "owner_role_id": "lead"}],
+  "roles": [
+    {"id": "lead", "name": "Lead", "principal_kind": "human", "permissions": ["organization.read", "approval.decide"]},
+    {"id": "dev", "name": "Developer", "principal_kind": "agent", "permissions": ["run.read"]}
+  ],
+  "missions": [{"id": "ship", "area_id": "engineering", "name": "Ship a release", "owner_role_id": "lead"}],
+  "workflows": [{"id": "ship-v1", "mission_id": "ship", "steps": [
+    {"id": "implement", "kind": "agent", "role_id": "dev", "next": ["review"]},
+    {"id": "review", "kind": "gate", "gate_id": "release", "next": ["announce"]},
+    {"id": "announce", "kind": "action", "next": []}
+  ]}],
+  "gates": [{"id": "release", "kind": "approval", "required_permissions": ["approval.decide"], "policy": "operator"}],
+  "agents": [{"id": "dev-1", "role_id": "dev"}],
+  "nodes": []
+}

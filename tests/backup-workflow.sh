@@ -74,6 +74,9 @@ case "$command" in
             pg_dump) printf 'fake PostgreSQL custom dump\n' ;;
             pg_restore) [ "${FAKE_PG_RESTORE_FAIL:-0}" = 0 ] || exit 1; cat >/dev/null ;;
             pg_isready) exit 0 ;;
+            # restore.sh: pg_restore and psql in one shell, in one transaction.
+            sh) case "$*" in *pg_restore*psql*) [ "${FAKE_PG_RESTORE_FAIL:-0}" = 0 ] || exit 1; cat >/dev/null ;;
+                *) echo "unexpected fake podman exec sh" >&2; exit 2 ;; esac ;;
             *) echo "unexpected fake podman exec" >&2; exit 2 ;;
         esac
         ;;
