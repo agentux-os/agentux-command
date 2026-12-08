@@ -282,6 +282,158 @@ pub fn validate(document: &Value, organization_id: &str) -> Vec<String> {
     problems
 }
 
+/// ADR 0015 organization definition template for an Infra, Code &
+/// Post-Quantum (PQC) Sonar audit (`sonar-pqc-audit`).
+pub fn sonar_pqc_audit_template(organization_id: &str, organization_name: &str) -> Value {
+    serde_json::json!({
+        "schema_version": "1.0",
+        "organization": {
+            "id": organization_id,
+            "name": organization_name,
+            "default_approval_policy": "human-required"
+        },
+        "areas": [
+            {
+                "id": "security",
+                "name": "Security & PQC Readiness",
+                "owner_role_id": "ciso"
+            }
+        ],
+        "roles": [
+            {
+                "id": "ciso",
+                "name": "CISO",
+                "principal_kind": "human",
+                "permissions": [
+                    "organization.read",
+                    "organization.publish",
+                    "run.read",
+                    "run.start",
+                    "run.cancel",
+                    "approval.decide",
+                    "artifact.read"
+                ]
+            },
+            {
+                "id": "code-auditor",
+                "name": "Code Auditor",
+                "principal_kind": "agent",
+                "permissions": ["run.read", "artifact.read"]
+            },
+            {
+                "id": "api-auditor",
+                "name": "API Auditor",
+                "principal_kind": "agent",
+                "permissions": ["run.read", "artifact.read"]
+            },
+            {
+                "id": "infra-auditor",
+                "name": "Infra Auditor",
+                "principal_kind": "agent",
+                "permissions": ["run.read", "artifact.read"]
+            },
+            {
+                "id": "pqc-auditor",
+                "name": "PQC Auditor",
+                "principal_kind": "agent",
+                "permissions": ["run.read", "artifact.read"]
+            },
+            {
+                "id": "pqc-verifier",
+                "name": "PQC Verifier",
+                "principal_kind": "agent",
+                "permissions": ["run.read", "artifact.read"]
+            }
+        ],
+        "missions": [
+            {
+                "id": "sonar-pqc-audit",
+                "area_id": "security",
+                "name": "Infra, Code & Post-Quantum (PQC) Audit",
+                "owner_role_id": "ciso",
+                "success_criteria": [
+                    "cbom_generated",
+                    "findings_verified",
+                    "report_published"
+                ]
+            }
+        ],
+        "workflows": [
+            {
+                "id": "sonar-audit-v1",
+                "mission_id": "sonar-pqc-audit",
+                "steps": [
+                    {
+                        "id": "discover",
+                        "kind": "agent",
+                        "role_id": "infra-auditor",
+                        "next": ["hypothesize"]
+                    },
+                    {
+                        "id": "hypothesize",
+                        "kind": "agent",
+                        "role_id": "pqc-auditor",
+                        "next": ["staging_probe_gate"]
+                    },
+                    {
+                        "id": "staging_probe_gate",
+                        "kind": "gate",
+                        "gate_id": "human-pqc-probe",
+                        "next": ["pqc_verify"]
+                    },
+                    {
+                        "id": "pqc_verify",
+                        "kind": "agent",
+                        "role_id": "pqc-verifier",
+                        "next": ["report"]
+                    },
+                    {
+                        "id": "report",
+                        "kind": "action",
+                        "next": []
+                    }
+                ]
+            }
+        ],
+        "gates": [
+            {
+                "id": "human-pqc-probe",
+                "kind": "approval",
+                "required_permissions": ["approval.decide"],
+                "policy": "human-required"
+            }
+        ],
+        "agents": [
+            {
+                "id": "code-auditor-1",
+                "role_id": "code-auditor",
+                "capabilities": ["code.audit", "secrets.scan"]
+            },
+            {
+                "id": "api-auditor-1",
+                "role_id": "api-auditor",
+                "capabilities": ["api.audit", "auth.review"]
+            },
+            {
+                "id": "infra-auditor-1",
+                "role_id": "infra-auditor",
+                "capabilities": ["infra.audit", "container.posture"]
+            },
+            {
+                "id": "pqc-auditor-1",
+                "role_id": "pqc-auditor",
+                "capabilities": ["crypto.cbom", "pqc.audit"]
+            },
+            {
+                "id": "pqc-verifier-1",
+                "role_id": "pqc-verifier",
+                "capabilities": ["pqc.verify", "tls.probe"]
+            }
+        ],
+        "nodes": []
+    })
+}
+
 /// Who did something: `{ "kind": "user" | "service" | …, "id": … }`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Actor {
@@ -1094,6 +1246,14 @@ mod tests {
                 "{problem:?} not in {problems:?}"
             );
         }
+    }
+
+    #[test]
+    fn sonar_pqc_audit_template_validates() {
+        assert_eq!(
+            validate(&sonar_pqc_audit_template("acme", "Acme Corp"), "acme"),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
