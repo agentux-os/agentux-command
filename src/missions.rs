@@ -77,6 +77,10 @@ pub struct Step {
     pub node_run_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub approval_id: String,
+    /// A gate's approval reached the Office. Until it has, the scheduler
+    /// asks again: a gate nobody can see would wait forever.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub recorded: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub decided_by: Option<Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -925,33 +929,22 @@ impl Engine {
         spec: &Value,
     ) -> Result<Run, Error> {
         if state.status == "waiting" {
-            return Ok(run);
+            return if state.recorded {
+                Ok(run)
+            } else {
+                self.record_gate(run, document, spec).await
+            };
         }
-        let gate_id = spec["gate_id"].as_str().unwrap_or_default();
-        let gate = document["gates"]
-            .as_array()
-            .and_then(|gs| gs.iter().find(|g| g["id"].as_str() == Some(gate_id)))
-            .cloned()
-            .unwrap_or(Value::Null);
         // A retried gate asks again, under a new approval.
         let attempt = state.attempt.max(0) + 1;
         let approval_id = format!("{}-{}-{attempt}", run.run_id, run.step);
-        let mission = document["missions"]
-            .as_array()
-            .and_then(|ms| {
-                ms.iter()
-                    .find(|m| m["id"].as_str() == Some(run.mission_id.as_str()))
-            })
-            .and_then(|m| m["name"].as_str())
-            .unwrap_or(run.mission_id.as_str())
-            .to_string();
         run.steps.insert(
             run.step.clone(),
             Step {
                 kind: "gate".into(),
                 status: "waiting".into(),
                 attempt,
-                approval_id: approval_id.clone(),
+                approval_id,
                 started_at: Some(Utc::now()),
                 ..Step::default()
             },
@@ -959,9 +952,33 @@ impl Engine {
         run.status = WAITING.into();
         run.run_at = None;
         let run = self.commit(run, "mission.run.gate_waiting", None).await?;
-        // The approval itself, on the run's own stream.
+        self.record_gate(run, document, spec).await
+    }
+
+    /// Records a waiting gate's approval in the Office, on the run's own
+    /// stream, and marks it recorded. When the Office does not take it (the
+    /// database went away in between), the run stays unrecorded and the next
+    /// tick asks again; the approval's event id makes that idempotent.
+    async fn record_gate(&self, run: Run, document: &Value, spec: &Value) -> Result<Run, Error> {
+        let Some(state) = run.steps.get(&run.step) else {
+            return Ok(run);
+        };
+        let gate_id = spec["gate_id"].as_str().unwrap_or_default();
+        let gate = document["gates"]
+            .as_array()
+            .and_then(|gs| gs.iter().find(|g| g["id"].as_str() == Some(gate_id)))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let mission = document["missions"]
+            .as_array()
+            .and_then(|ms| {
+                ms.iter()
+                    .find(|m| m["id"].as_str() == Some(run.mission_id.as_str()))
+            })
+            .and_then(|m| m["name"].as_str())
+            .unwrap_or(run.mission_id.as_str());
         let event = office::Event {
-            event_id: format!("{approval_id}-requested"),
+            event_id: format!("{}-requested", state.approval_id),
             event_type: "approval.requested".into(),
             organization_id: run.organization_id.clone(),
             node_id: format!("command.gate.{}", run.run_id),
@@ -972,7 +989,7 @@ impl Engine {
             actor: Some(engine_actor()),
             definition_version: format!("definition-{}", run.definition_version),
             data: Some(json!({
-                "id": approval_id,
+                "id": state.approval_id,
                 "runId": run.run_id,
                 "missionId": run.mission_id,
                 "gateId": gate_id,
@@ -985,11 +1002,29 @@ impl Engine {
         };
         if let Err(e) = self.office.apply_event(event).await {
             eprintln!(
-                "agentux-command: run {}: the approval was not recorded: {e}",
+                "agentux-command: run {}: the approval was not recorded; asking again later: {e}",
                 run.run_id
             );
+            return Ok(run);
         }
-        Ok(run)
+        let mut recorded = run.clone();
+        if let Some(state) = recorded.steps.get_mut(&recorded.step) {
+            state.recorded = true;
+        }
+        recorded.revision += 1;
+        recorded.updated_at = Utc::now();
+        match self.store.save(&recorded).await {
+            Ok(()) => Ok(recorded),
+            // Recorded, but not saved as such: the next tick records it
+            // again (a duplicate the Office ignores) and saves it then.
+            Err(e) => {
+                eprintln!(
+                    "agentux-command: run {}: the recorded approval was not saved: {e}",
+                    run.run_id
+                );
+                Ok(run)
+            }
+        }
     }
 
     /// The policy of the gate `approval_id` stands for, if it is one of a
@@ -1224,7 +1259,9 @@ impl Engine {
                 .steps
                 .get(&run.step)
                 // Gates wait for people, held steps for someone at the node.
-                .is_some_and(|s| (s.kind == "gate" && s.status == "waiting") || s.status == "held");
+                .is_some_and(|s| {
+                    (s.kind == "gate" && s.status == "waiting" && s.recorded) || s.status == "held"
+                });
             if !due || idle_gate {
                 continue;
             }
