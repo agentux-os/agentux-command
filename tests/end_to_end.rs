@@ -243,6 +243,7 @@ async fn a_real_node_enrolls_reports_and_takes_commands() {
                 Some(CommandOptions {
                     policy: Policy::default(),
                     pending,
+                    accepted: Default::default(),
                 }),
                 |_| {},
                 async {
@@ -621,6 +622,7 @@ async fn an_organization_runs_a_mission_on_a_real_node_through_a_human_gate() {
                 Some(CommandOptions {
                     policy: Policy::parse("commands:\n  run.start: allow\n").unwrap(),
                     pending,
+                    accepted: Default::default(),
                 }),
                 |_| {},
                 async {
@@ -944,6 +946,7 @@ async fn an_organization_runs_a_mission_on_a_real_node_through_a_human_gate() {
                 Some(CommandOptions {
                     policy: Policy::parse("commands:\n  run.start: allow\n").unwrap(),
                     pending,
+                    accepted: Default::default(),
                 }),
                 |_| {},
                 async {
@@ -1002,6 +1005,233 @@ async fn an_organization_runs_a_mission_on_a_real_node_through_a_human_gate() {
     let _ = tokio::time::timeout(Duration::from_secs(10), gateway_after_restart).await;
     let _ = stop_command_after_restart.send(());
     let _ = tokio::time::timeout(Duration::from_secs(10), command_server_after_restart).await;
+    let _ = stop_daemon.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(10), daemon).await;
+}
+
+/// Polls the organization's catalog view until `check` holds for `node`.
+async fn wait_for_catalog(
+    app: &Router,
+    node: &str,
+    what: &str,
+    check: impl Fn(&Value) -> bool,
+) -> Value {
+    for _ in 0..600 {
+        let (_, view) = call(
+            app,
+            "GET",
+            "/v1/organizations/acme/catalog",
+            "demo-leader",
+            None,
+        )
+        .await;
+        if let Some(found) = view["nodes"]
+            .as_array()
+            .and_then(|l| l.iter().find(|n| n["nodeId"] == node))
+            && check(found)
+        {
+            return view;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+/// The organization catalog (command#57, protocol ADR 0021) on a real node:
+/// published in Command, applied by agentux-core's gateway to its
+/// organization layer, its node policy then refusing what it denies, and a
+/// rollback applied as a newer revision.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_node_applies_the_organization_catalog_and_its_policy() {
+    let handler = Handler::new().with_open_nodes(false);
+    let app = handler.router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, app.clone()).into_future());
+
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agentuxd.sock");
+    let engine = Engine::new(
+        Store::open(&dir.path().join("agentuxd.db")).unwrap(),
+        Arc::new(FakeExecutor::default()),
+    );
+    let (stop_daemon, daemon_stopped) = tokio::sync::oneshot::channel::<()>();
+    let daemon = tokio::spawn({
+        let socket = socket.clone();
+        async move {
+            agentuxd::server::serve(engine, &socket, async {
+                let _ = daemon_stopped.await;
+            })
+            .await
+        }
+    });
+    while !socket.exists() {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (status, issued) = call(
+        &app,
+        "POST",
+        "/v1/enrollment-tokens",
+        "demo-leader",
+        Some(json!({"organizationId": "acme", "nodeName": "catalog-node"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let token = issued["tokens"][0]["token"].as_str().unwrap().to_string();
+    let (config, _) = agentux_gateway::enroll(&url, &token, None, "host")
+        .await
+        .unwrap();
+
+    // This node takes the organization's bundles without asking.
+    let catalog_file = dir.path().join("state").join("organization-catalog.json");
+    let policy = Policy::parse("commands:\n  catalog.apply: allow\n")
+        .unwrap()
+        .with_organization_file(catalog_file.clone());
+    let (stop_gateway, gateway_stopped) = tokio::sync::oneshot::channel::<()>();
+    let gateway = tokio::spawn({
+        let config = config.clone();
+        let socket = socket.clone();
+        let state = dir.path().join("gateway.json");
+        let pending = dir.path().join("pending.json");
+        async move {
+            agentux_gateway::run(
+                config.clone(),
+                socket,
+                Http::new(&config).unwrap(),
+                Some(state),
+                "0.0.0-e2e",
+                Some(CommandOptions {
+                    policy,
+                    pending,
+                    accepted: Default::default(),
+                }),
+                |_| {},
+                async {
+                    let _ = gateway_stopped.await;
+                },
+            )
+            .await
+        }
+    });
+    let node = wait_for_node(&app, "catalog-node", "the node's connection", |n| {
+        n["connected"] == true
+    })
+    .await;
+    assert!(
+        node["acceptedCapabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|c| c == "organization.catalog.v1"),
+        "{node}"
+    );
+
+    let publish = |catalog: Value| {
+        let app = app.clone();
+        async move {
+            let document = json!({
+                "schema_version": "1.0",
+                "organization": {"id": "acme", "name": "Acme"},
+                "areas": [], "roles": [], "missions": [], "workflows": [],
+                "gates": [], "agents": [], "nodes": [],
+                "catalog": catalog,
+            });
+            let (status, draft) = call(
+                &app,
+                "POST",
+                "/v1/organizations/acme/definitions",
+                "demo-leader",
+                Some(document),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "{draft}");
+            let version = draft["definition_version"].as_i64().unwrap();
+            let (status, body) = call(
+                &app,
+                "POST",
+                &format!("/v1/organizations/acme/definitions/{version}/publish"),
+                "demo-leader",
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            version
+        }
+    };
+
+    // v1 denies harness.list on the organization's nodes.
+    let v1 = publish(json!({
+        "tools": {"instructions": [{"name": "house-style", "text": "Be brief."}]},
+        "node_policy": {"commands": {"harness.list": "deny"}},
+    }))
+    .await;
+    let view = wait_for_catalog(&app, "catalog-node", "v1 applied", |n| {
+        n["status"] == "applied"
+    })
+    .await;
+    assert_eq!(view["current"]["catalogVersion"], v1);
+    let stored = agentux_config::organization::read(&catalog_file)
+        .unwrap()
+        .expect("the gateway wrote the organization layer");
+    assert_eq!(stored.apply_revision, 1);
+    assert_eq!(stored.catalog_version, v1 as u64);
+    assert_eq!(stored.sha256, view["current"]["sha256"].as_str().unwrap());
+
+    // The organization's deny now holds on the node.
+    let (status, refused) = call(
+        &app,
+        "POST",
+        "/v1/nodes/catalog-node/commands",
+        "demo-leader",
+        Some(json!({"method": "harness.list", "params": {}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{refused}");
+    assert_eq!(refused["error"]["code"], auxp::codes::DENIED);
+
+    // v2 lifts it; a rollback to v1 reaches the node as revision 3.
+    let v2 = publish(json!({
+        "tools": {"instructions": [{"name": "house-style", "text": "Be brief."}]},
+    }))
+    .await;
+    wait_for_catalog(&app, "catalog-node", "v2 applied", |n| {
+        n["status"] == "applied" && n["delivery"]["catalogVersion"] == v2
+    })
+    .await;
+    let (status, listed) = call(
+        &app,
+        "POST",
+        "/v1/nodes/catalog-node/commands",
+        "demo-leader",
+        Some(json!({"method": "harness.list", "params": {}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/organizations/acme/catalog/rollback",
+        "demo-leader",
+        Some(json!({"definitionVersion": v1})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    wait_for_catalog(&app, "catalog-node", "the rollback applied", |n| {
+        n["status"] == "applied" && n["delivery"]["applyRevision"] == 3
+    })
+    .await;
+    let stored = agentux_config::organization::read(&catalog_file)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (stored.apply_revision, stored.catalog_version),
+        (3, v1 as u64)
+    );
+
+    let _ = stop_gateway.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(10), gateway).await;
     let _ = stop_daemon.send(());
     let _ = tokio::time::timeout(Duration::from_secs(10), daemon).await;
 }
