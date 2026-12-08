@@ -97,7 +97,7 @@ The figures are a coarse database-wide delta, not per-table.
 **Creating mission runs sometimes answered 409** ("try again"), 11 times in
 1,600 runs, for runs that had been created, so a retry duplicated them.
 Fixed in [#96](https://github.com/agentux-os/agentux-command/issues/96): the
-start now answers with the created run.
+start now answers with the created run, and the benchmark fails on any 409.
 
 ## Not measured (UNQUALIFIED)
 
