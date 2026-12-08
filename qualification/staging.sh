@@ -240,7 +240,8 @@ completed_runs() {
 start_node() {
     api POST /v1/enrollment-tokens "{\"organizationId\":\"$org\",\"nodeName\":\"$node\"}"
     expect "200 201" "an enrollment token"
-    jq -r '.tokens[0].token' <<<"$body" | podman secret create --replace agentux-staging-enroll - >/dev/null
+    podman secret rm agentux-staging-enroll >/dev/null 2>&1 || true
+    jq -r '.tokens[0].token' <<<"$body" | podman secret create agentux-staging-enroll - >/dev/null
     podman run -d --name "$node_container" --network host \
         -v "$node_volume:/home/dev" \
         --secret agentux-staging-enroll,type=env,target=AGENTUX_NODE_TOKEN \
