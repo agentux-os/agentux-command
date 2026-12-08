@@ -85,8 +85,10 @@ start_unit() {
     local line
     line=$(awk -v unit="---$1.service---" '$0 == unit { on = 1; next } /^---/ { on = 0 } on && /^ExecStart=/ { sub(/^ExecStart=/, ""); print }' "$work/units.txt")
     [ -n "$line" ] || { echo "no ExecStart for $1" >&2; return 1; }
-    line=${line//--sdnotify=conmon/}
-    line=${line//--cgroups=split/}
+    # Options only systemd can serve (its cgroup, notify socket and %t/%N
+    # specifiers), as different Podman versions write them.
+    line=$(sed -E 's/ --(cidfile|sdnotify|cgroups)(=| )[^ ]+//g' <<<"$line")
+    if [[ $line == *%* ]]; then echo "a systemd specifier is left in: $line" >&2; return 1; fi
     # Kept after it exits, for its logs (journald keeps them under systemd);
     # stop_container removes it.
     line=${line// --rm / }
