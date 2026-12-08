@@ -1,7 +1,7 @@
 # AgentUX Command production readiness profile
 
 **Profile version:** 1.0
-**Status:** Initial qualification target; not a statement of measured availability or capacity.
+**Status:** Initial qualification target. Capacity is measured on reference hardware ([capacity.md](capacity.md)); availability is not measured.
 
 **Applies to:** the PostgreSQL-backed Command service and the single-host Podman bundle in `deploy/`.
 
@@ -82,7 +82,7 @@ operator-provided node_exporter textfile collector.
 | Events | Durable event log and replay; delivery to a configured event webhook is at least once. | Consumer idempotency, webhook availability, monitoring/alerting (metrics work is #50), storage sizing, and any retention/archive policy. |
 | Mission schedules | Durable one-time and cron schedules, firing history, and run links in PostgreSQL; occurrence and lag metrics. | Operator-defined schedule correctness, timezone review, and workload limits. Office and the Command console manage them (agentux-apps #23). |
 | Backup and recovery | Manual dump/restore, a Restic/systemd off-host workflow, integrity checksum, projection check command, and CI restore drill. | Remote destination and credentials, host scheduling/monitoring, retention choice, production-sized restore drills, replacement-host readiness, and achieved RPO/RTO. |
-| Capacity and availability | No measured production capacity or availability claim in this profile. | Select workloads within subsequently qualified limits; provide host, network, storage, database, and operational resilience. |
+| Capacity and availability | Capacity measured on reference hardware only ([capacity.md](capacity.md)); no availability claim in this profile. | Select workloads within subsequently qualified limits; provide host, network, storage, database, and operational resilience. |
 
 ## Objectives and qualification status
 
@@ -103,34 +103,24 @@ For a 30-day month, 99.5% corresponds to a maximum error budget of 3 hours,
 
 ## Capacity and retention envelope
 
-There is currently **no qualified numeric production range** for the following
-dimensions. The lower and upper bounds are intentionally left unclaimed. The
-repeatable harness and test procedure are in [`benchmarks/`](../benchmarks/README.md);
-no dedicated target-hardware evidence has been captured, so this change does
-not qualify a numeric limit. Development-machine and harness-test results are
-not production capacity results.
+Measured limits are in [capacity.md](capacity.md) (command#52). They hold for
+the hardware and workload recorded there: a 4-vCPU GitHub-hosted runner
+running the bundle with untuned PostgreSQL. **They are not a guarantee on
+other hardware.** Each release's own figures are attached to its GitHub
+release (`benchmark.json`), compared with the previous release's. Anything
+outside the measured range is **UNQUALIFIED**.
 
-| Dimension | Initial supported range | Qualification owner and method |
+| Dimension | Measured range (reference hardware) | Qualification owner and method |
 |---|---|---|
-| Organizations per deployment | **UNQUALIFIED** (no numeric range) | Command team: benchmark tenant mix, state size, and concurrent reads/writes in [#52](https://github.com/agentux-os/agentux-command/issues/52). |
-| Nodes per deployment | **UNQUALIFIED** (no numeric range) | Command team: benchmark heartbeats, connections, reconnects, and event load in [#52](https://github.com/agentux-os/agentux-command/issues/52); exercise real gateway behavior in [#54](https://github.com/agentux-os/agentux-command/issues/54). |
-| Concurrent missions and operators | **UNQUALIFIED** (no numeric range) | Command team: benchmark transitions, API reads, and live streams in [#52](https://github.com/agentux-os/agentux-command/issues/52). |
-| Event ingestion | **UNQUALIFIED** (no sustained or burst rate) | Command team: report throughput, p50/p95/p99 latency, errors, resource use, and database growth in [#52](https://github.com/agentux-os/agentux-command/issues/52). |
-| Database and event-log size | **UNQUALIFIED** (no maximum size or growth rate) | Operator measures its workload with the storage report; Command team establishes tested thresholds and overload behavior in [#52](https://github.com/agentux-os/agentux-command/issues/52). Alerting examples and signals are tracked in [#50](https://github.com/agentux-os/agentux-command/issues/50). |
-| Event retention | Indefinite by default; no qualified duration or maximum retained volume. Optional pruning requires operator-selected age and archive destination. | Operator sets and backs up policy/archive; Command team verifies correctness and growth characteristics. Use the event-growth report; capacity tests in [#52](https://github.com/agentux-os/agentux-command/issues/52). |
+| Organizations per deployment | **UNQUALIFIED**: one organization measured | Command team: tenant-mix benchmark still to add to [`qualification/benchmark.sh`](../qualification/benchmark.sh). |
+| Nodes per deployment | Heartbeats from 16 concurrent nodes at about 1.3k/s, p99 25 ms. 64 nodes measured, plus 256 in overload. WebSocket connections at scale are **UNQUALIFIED** | Command team: [capacity.md](capacity.md); real gateway behavior in the staging qualification ([#54](https://github.com/agentux-os/agentux-command/issues/54)). |
+| Concurrent missions and operators | 16 concurrent clients: transitions about 40/s (p99 0.5 s), projection reads about 185/s, replay about 160/s, live streams about 390/s. 64 clients exceed the criteria | Command team: [capacity.md](capacity.md). |
+| Event ingestion | About **50 events/s sustained** with 16 concurrent nodes (p99 0.44 s). Ingestion is serialized: more clients add latency, not throughput | Command team: [capacity.md](capacity.md). Overload produces client timeouts, not 429/503; alert on latency ([#50](https://github.com/agentux-os/agentux-command/issues/50)). |
+| Database and event-log size | **UNQUALIFIED** beyond about 3,000 events. Growth measured at 32–47 MiB per 1,200 writes plus 400 mission runs | Operator measures its workload with the storage report; Command team: [capacity.md](capacity.md). Alerting in [#50](https://github.com/agentux-os/agentux-command/issues/50). |
+| Event retention | Indefinite by default; no qualified duration or maximum retained volume. Optional pruning requires an operator-selected age and archive destination. | Operator sets and backs up the policy and archive; Command team verifies correctness. Pruning under load is **UNQUALIFIED**. |
 
-Issue [#52](https://github.com/agentux-os/agentux-command/issues/52) owns
-repeatable load benchmarks and publishes measured limits. The repository now
-contains a bounded HTTP workload runner and procedures for event ingestion and
-replay, heartbeats, mission transitions, Office projections/live streams, and
-database growth/retention. Results must record hardware, workload, throughput,
-p50/p95/p99 latency, CPU/memory, database growth, error rate, and overload
-behavior. **All dimensions in the table above remain UNQUALIFIED until a
-repeatable run on the target hardware is retained and linked here.** A release
-can claim only the ranges covered by retained benchmark evidence. Issue
-[#54](https://github.com/agentux-os/agentux-command/issues/54) qualifies the
-release with a deployed image, a real node gateway, and controlled failures.
-[ADR 0027](https://github.com/agentux-os/agentux/blob/main/docs/adr/0027-command-single-host-production.md) uses those results as one of its triggers to revisit the single-host
+[ADR 0027](https://github.com/agentux-os/agentux/blob/main/docs/adr/0027-command-single-host-production.md)
+uses these results as one of its triggers to revisit the single-host
 topology.
 
 ## Release qualification checklist

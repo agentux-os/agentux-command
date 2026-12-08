@@ -68,7 +68,7 @@ That contract is defined in [AgentUX Protocol](https://github.com/agentux-os/age
 
 ## Status
 
-The implementation on `main` is the source of truth for current Command and gateway behavior. Versioned remote compatibility belongs to [AgentUX Protocol](https://github.com/agentux-os/agentux-protocol); this README does not assign release-specific protocol versions. Production availability, capacity and recovery remain unqualified until the evidence in the [production profile](docs/production-readiness.md) is collected.
+The implementation on `main` is the source of truth for current Command and gateway behavior. Versioned remote compatibility belongs to [AgentUX Protocol](https://github.com/agentux-os/agentux-protocol); this README does not assign release-specific protocol versions. Production availability and recovery remain unqualified until the evidence in the [production profile](docs/production-readiness.md) is collected. Capacity is measured on reference hardware only ([docs/capacity.md](docs/capacity.md)), and each release is qualified in staging ([qualification/](qualification/README.md)).
 
 ## Production profile
 
