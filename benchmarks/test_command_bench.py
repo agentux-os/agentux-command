@@ -150,6 +150,16 @@ class BenchmarkTests(unittest.TestCase):
                                "sequence": "{lane_sequence}"}, 7, 1, 3)
         self.assertEqual(value, {"event": "evt-8", "node": "node-2", "sequence": 3})
 
+    def test_value_markers_take_the_indexed_server_ids(self):
+        values = {"run": ["run-a", "run-b"]}
+        self.assertEqual(bench._expand("/runs/{value:run}/pause", 1, 0, 1, values), "/runs/run-b/pause")
+        config = {"base_url": self.base, "requests": 2, "concurrency": 1,
+                  "scenarios": [{"name": "x", "path": "/runs/{value:run}", "values": values}]}
+        self.assertIs(bench.validate_config(config), config)
+        for bad in ({"run": ["only-one"]}, {"run": "run-a"}, {"run": [1, 2]}, ["run-a"]):
+            with self.assertRaises(ValueError):
+                bench.validate_config({**config, "scenarios": [{"name": "x", "path": "/", "values": bad}]})
+
     def test_config_loads_checked_in_scenarios(self):
         data = json.loads((Path(__file__).with_name("scenarios.example.json")).read_text())
         checked = {"base_url": self.base, "requests": 10, "concurrency": 2, "scenarios": data["scenarios"]}

@@ -66,6 +66,13 @@ def validate_config(config):
         interval = scenario.get("interval_seconds", 0)
         if not isinstance(interval, (int, float)) or isinstance(interval, bool) or interval < 0 or interval > 300:
             raise ValueError(f"scenario {scenario['name']} interval_seconds must be in [0, 300]")
+        values = scenario.get("values")
+        if values is not None and (
+                not isinstance(values, dict)
+                or not all(isinstance(name, str) and isinstance(items, list) and len(items) >= requests
+                           and all(isinstance(item, str) for item in items)
+                           for name, items in values.items())):
+            raise ValueError(f"scenario {scenario['name']} values must map names to at least `requests` strings")
         token_env = scenario.get("token_env")
         if token_env is not None and (not isinstance(token_env, str) or not token_env):
             raise ValueError(f"scenario {scenario['name']} token_env must be a non-empty environment variable name")
@@ -92,8 +99,13 @@ def percentiles(values):
     return {"p50": percentile(0.50), "p95": percentile(0.95), "p99": percentile(0.99)}
 
 
-def _expand(value, index, lane, lane_sequence):
+def _expand(value, index, lane, lane_sequence, values=None):
+    """Fills the markers: {index} and {lane} (from 1), {index_int} and
+    {lane_sequence} as numbers, and {value:NAME}, the index-th item of the
+    scenario's `values` list NAME (ids the server made, such as run ids)."""
     if isinstance(value, str):
+        for name, items in (values or {}).items():
+            value = value.replace("{value:" + name + "}", items[index])
         numeric = {"{index_int}": index + 1, "{lane_sequence}": lane_sequence}
         if value in numeric:
             return numeric[value]
@@ -102,16 +114,17 @@ def _expand(value, index, lane, lane_sequence):
             value = value.replace(marker, str(number))
         return value
     if isinstance(value, list):
-        return [_expand(item, index, lane, lane_sequence) for item in value]
+        return [_expand(item, index, lane, lane_sequence, values) for item in value]
     if isinstance(value, dict):
-        return {key: _expand(item, index, lane, lane_sequence) for key, item in value.items()}
+        return {key: _expand(item, index, lane, lane_sequence, values) for key, item in value.items()}
     return value
 
 
 def _request(base_url, scenario, index, lane, lane_sequence, timeout):
     method = scenario.get("method", "GET").upper()
-    path = _expand(scenario["path"], index, lane, lane_sequence)
-    body = _expand(scenario.get("json"), index, lane, lane_sequence)
+    values = scenario.get("values")
+    path = _expand(scenario["path"], index, lane, lane_sequence, values)
+    body = _expand(scenario.get("json"), index, lane, lane_sequence, values)
     headers = {"Accept": "application/json"}
     token_env = scenario.get("token_env")
     if token_env:

@@ -105,3 +105,53 @@ qualification/staging.sh --image ghcr.io/agentux-os/agentux-command:0.2.1 \
 ```
 
 Without `--core-version`, it uses agentux-core's latest release.
+
+# Capacity benchmark
+
+`benchmark.sh` deploys an image from the bundle, as `staging.sh` does, and
+measures it with `benchmarks/command_bench.py` (command#52).
+- **Workload:** event ingestion, heartbeats, Office replay, projection and
+  live-stream reads, and mission transitions.
+- **Levels:** run at a ladder of concurrency levels. Each level enrolls its
+  own nodes (`POST /v1/enroll`) and creates its own mission runs.
+- **Measured:** throughput, p50/p95/p99, errors, Command's CPU and memory
+  (read from `/proc` for its host PID), and database growth.
+
+**Criteria, fixed in the script before measuring:**
+- **Levels:** no failed request, and p99 at most 2 s for node traffic and
+  1 s otherwise. The highest level that meets them is recorded as
+  `qualified`.
+- **Overload:** far more concurrency than the ladder. Command must stay
+  running, stay under 1 GiB resident and be ready again within 60 s.
+
+**Profiles:**
+- `ci` runs levels 1, 4, 16 and 64, 400 requests each, and an overload of
+  256. It takes about 5 minutes.
+- `full` runs 1 to 128 with 2,000 requests each, and an overload of 512,
+  for dedicated target hardware.
+
+**Results.** `DIR/results/benchmark.json` (`agentux-command-benchmark.v1`)
+records:
+- the image and its digest;
+- the host, including the PostgreSQL version and `shared_buffers`;
+- every level, the overload and the qualified level;
+- the harness's raw reports, in `raw/`.
+
+**Comparison with `--baseline`.** `benchmarks/compare.py` compares the
+results with an earlier run, level by level. It fails on a regression
+measured on the same hardware, and only reports one measured on other
+hardware.
+
+**In CI.** The `benchmark` job of `.github/workflows/qualify.yml` runs the
+`ci` profile after the staging qualification:
+- it compares with the previous release's `benchmark.json`;
+- it writes the table to the job summary;
+- on a release tag, it attaches the results to the GitHub release.
+
+[docs/capacity.md](../docs/capacity.md) has the reference measurement and
+what it found.
+
+```sh
+qualification/benchmark.sh --image ghcr.io/agentux-os/agentux-command:0.2.1 \
+  --profile full --baseline previous/benchmark.json --out /tmp/benchmark
+```
