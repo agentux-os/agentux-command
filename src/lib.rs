@@ -6,6 +6,7 @@
 //! policy decides which commands it accepts.
 
 pub mod auth;
+pub mod catalogs;
 pub mod channel;
 pub mod definitions;
 pub mod enroll;

@@ -54,10 +54,10 @@ That contract is defined in [AgentUX Protocol](https://github.com/agentux-os/age
 - OIDC operator sessions and capability-checked Console and Office access
 - Durable one-time and recurring mission schedules with timezone-aware cron, missed-run and overlap policies, firing history, and run links
 - Requirement-aware node placement: missions can require agent CLIs, and runs go to the least busy ready node that reports them (see [Missions](#missions))
+- Organization tool catalogs and policies (MCP servers, skills, instructions, node policy and permission defaults), published with the definition and delivered to every node that accepts `organization.catalog.v1`, with per-node status and rollback (see [Organization catalogs](#organization-catalogs))
 
 ## Planned capabilities
 
-- **Organization-shared tool catalogs and policies** ([#57](https://github.com/agentux-os/agentux-command/issues/57)).
 
 ## Non-goals
 
@@ -208,6 +208,59 @@ approved (409 `review_required` otherwise; a later save needs a new approval).
 Two publications of the same draft: the second gets 409. Publishing records `organization.definition.published` in the Office
 event log, and the Office projection takes the organization, its areas,
 missions and agents, and the definition version from it.
+
+## Organization catalogs
+
+A definition may carry a `catalog` section: the organization's tools and
+rules for its nodes (protocol ADR 0021).
+
+```json
+"catalog": {
+  "tools": {
+    "mcp": [{"name": "github", "command": "github-mcp-server",
+             "env": {"GITHUB_PERSONAL_ACCESS_TOKEN": {"secret": "GITHUB_TOKEN"}}}],
+    "skills": [{"name": "review", "git": "https://git.example.org/skills.git",
+                "rev": "<full commit id>", "digest": "sha256:<tree digest>"}],
+    "instructions": [{"name": "house-style", "text": "…"}]
+  },
+  "node_policy": {"commands": {"run.start": "confirm"}},
+  "permissions": {"default": "ask", "read": "allow", "roles": {"reviewer": {"edit": "deny"}}}
+}
+```
+
+It is drafted, reviewed, published and audited with the definition, and it
+validates against the protocol's rules: secrets are `{secret: NAME}`
+references each node resolves locally, skills come only from pinned Git,
+and `node_policy` cannot name `catalog.apply`.
+
+- **Assignment:** publishing a version whose `catalog` differs from the one in
+  force makes it the organization's catalog; its `catalogVersion` is that
+  definition version. A publication that leaves the catalog as it was
+  assigns nothing.
+- **Delivery:** Command sends `catalog.apply` to every node of the
+  organization that accepted `organization.catalog.v1`, when the catalog
+  changes and when a node connects without it. Each delivery has a per-node
+  `applyRevision` above any the node holds, so nothing older ever replaces
+  something newer. Nodes without the capability are listed as `unsupported`
+  and sent nothing. `catalog.apply` cannot be sent through
+  `/v1/nodes/<node>/commands`.
+- **Rollback:** an earlier published version's catalog is put back as a new
+  assignment, which nodes get as a newer revision.
+- **Audit:** `catalog.assigned` (who, which version, which nodes) and
+  `catalog.delivery` (each node's answer, its conflicts or error code) go to
+  the organization's event log.
+
+```text
+GET  /v1/organizations/<org>/catalog           organization.read     (the catalog in force and each node's status)
+POST /v1/organizations/<org>/catalog/rollback  organization.publish  {"definitionVersion": <published version>}
+```
+
+Each node's `status` is `applied`, `pending`, `sending`,
+`awaiting_confirmation` (held for someone at the node), `denied`, `failed`
+(with the node's `error.code`, such as `catalog_invalid` or
+`catalog_stale`), `unreachable`, `unsupported`, or `none` when nothing is
+assigned. Where a node's own policy is stricter than the organization's,
+`delivery.conflicts` says which rule won.
 
 ## The whole workflow, end to end
 

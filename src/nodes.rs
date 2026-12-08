@@ -28,6 +28,11 @@ pub struct Node {
     /// Optional protocol extensions Command accepted during the latest hello.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted_capabilities: Vec<String>,
+    /// The organization catalog the node holds (`node.hello`
+    /// `appliedCatalog`, protocol ADR 0021), as it last reported or
+    /// answered.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub applied_catalog: Option<Value>,
     pub status: String,
     #[serde(rename = "agentuxVersion", skip_serializing_if = "String::is_empty")]
     pub agentux_version: String,
@@ -234,6 +239,20 @@ impl Registry {
         node.status = "online".into();
         self.stored(&node);
         nodes.insert(node.id.clone(), node);
+    }
+
+    /// Records the catalog a node answered it applied (its next hello
+    /// reports the same).
+    pub fn set_applied_catalog(&self, id: &str, organization_id: &str, applied: Value) {
+        let mut nodes = self.lock();
+        if let Some(node) = nodes
+            .get_mut(id)
+            .filter(|node| node.organization_id == organization_id)
+        {
+            node.applied_catalog = Some(applied);
+            let node = node.clone();
+            self.stored(&node);
+        }
     }
 
     pub fn heartbeat(&self, id: &str, status: &str) {

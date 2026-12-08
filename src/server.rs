@@ -21,6 +21,7 @@ use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 
 use crate::auth::{self, DemoTokens, Principal, ServiceTokens, Sessions};
+use crate::catalogs;
 use crate::channel::{Hub, SendError};
 use crate::definitions::{self, Actor};
 use crate::oidc::{self, Oidc};
@@ -46,6 +47,7 @@ const SUPPORTED_NODE_CAPABILITIES: &[&str] = &[
     EVENT_REPLAY_CAPABILITY,
     SNAPSHOT_CHECKPOINT_CAPABILITY,
     ARTIFACT_LIFECYCLE_CAPABILITY,
+    crate::catalogs::CAPABILITY,
 ];
 /// Protocol ADR 0020: accepted only with execution activity, event replay
 /// and snapshot checkpoints.
@@ -116,6 +118,11 @@ struct Inner {
     console_dir: Option<std::path::PathBuf>,
     /// Organization definitions and their audit log.
     definitions: Arc<dyn definitions::Store>,
+    /// Organization catalogs in force and their deliveries to nodes.
+    catalogs: Arc<dyn catalogs::Store>,
+    /// Held while deciding what to send a node, so two triggers never send
+    /// it the same catalog at once.
+    catalog_decisions: tokio::sync::Mutex<()>,
     /// The database, when Command keeps its state in one: event delivery
     /// reads its outbox.
     database: Option<deadpool_postgres::Pool>,
@@ -186,6 +193,8 @@ impl Handler {
                 office_organization: String::new(),
                 console_dir: None,
                 definitions: Arc::new(definitions::Memory::default()),
+                catalogs: Arc::new(catalogs::Memory::default()),
+                catalog_decisions: tokio::sync::Mutex::new(()),
                 database: None,
                 changed: tokio::sync::Notify::new(),
                 runs: Arc::new(missions::Memory::default()),
@@ -212,6 +221,7 @@ impl Handler {
             .with_service_tokens(Arc::new(auth::PostgresTokens::new(pool.clone())))
             .with_sessions(Arc::new(auth::PostgresSessions::new(pool.clone())))
             .with_definitions(Arc::new(definitions::Postgres::new(pool.clone())))
+            .with_catalogs(Arc::new(catalogs::Postgres::new(pool.clone())))
             .with_runs(Arc::new(missions::Postgres::new(pool.clone())))
             .with_schedules(Arc::new(schedules::Postgres::new(pool.clone())))
             .with_stored_nodes(pool.clone())
@@ -276,6 +286,11 @@ impl Handler {
     }
 
     /// Keeps organization definitions and their audit log in `store`.
+    pub fn with_catalogs(mut self, store: Arc<dyn catalogs::Store>) -> Self {
+        self.inner.catalogs = store;
+        self
+    }
+
     pub fn with_definitions(mut self, store: Arc<dyn definitions::Store>) -> Self {
         self.inner.definitions = store;
         self
@@ -457,6 +472,11 @@ impl Handler {
             .route(
                 "/v1/organizations/{org}/definitions/{version}/reviews",
                 post(review_definition),
+            )
+            .route("/v1/organizations/{org}/catalog", get(organization_catalog))
+            .route(
+                "/v1/organizations/{org}/catalog/rollback",
+                post(rollback_catalog),
             )
             .route("/v1/organizations/{org}/audit", get(organization_audit))
             .route("/v1/organizations/{org}/audit/export", get(export_audit))
@@ -731,6 +751,10 @@ impl Inner {
                 capabilities: Some(p.capabilities),
                 agentux_version: p.agentux_version,
                 last_seen_at: p.occurred_at,
+                applied_catalog: raw
+                    .as_ref()
+                    .and_then(|params| params.get("appliedCatalog"))
+                    .cloned(),
                 ..nodes::Node::default()
             }),
             "node.heartbeat" => {
@@ -810,6 +834,28 @@ impl Inner {
         self.changed.notify_waiters();
         let engine = self.engine();
         let nodes = NodesVia(self);
+        if method == "command.completed" && data["method"].as_str() == Some("catalog.apply") {
+            let (status, conflicts, failure) = catalogs::completed(&data);
+            let command_id = data["commandId"].as_str().unwrap_or_default();
+            match self
+                .catalogs
+                .finish(
+                    &org,
+                    &node,
+                    command_id,
+                    status,
+                    conflicts,
+                    failure,
+                    Utc::now(),
+                )
+                .await
+            {
+                Ok(Some(delivery)) => self.catalog_delivered(&delivery).await,
+                Ok(None) => {}
+                Err(e) => eprintln!("agentux-command: catalog: {node} in {org}: {e}"),
+            }
+            return;
+        }
         let moved = if method == "command.completed" {
             engine
                 .command_completed(
@@ -835,6 +881,13 @@ impl Inner {
     /// is its audit trail: what, who, and what it touched (never secrets or
     /// prompts).
     async fn audit(&self, org: &str, event_type: &str, operator: &Principal, data: Value) {
+        self.audit_as(org, event_type, Actor::of(&operator.subject), data)
+            .await;
+    }
+
+    /// [`Self::audit`] for an action Command itself took (a catalog's
+    /// delivery to a node).
+    async fn audit_as(&self, org: &str, event_type: &str, actor: Actor, data: Value) {
         let event_id = format!("audit-{}", random_hex(12));
         let event = office::Event {
             event_id: event_id.clone(),
@@ -843,7 +896,7 @@ impl Inner {
             node_id: "command.audit".into(),
             occurred_at: crate::now_rfc3339(),
             correlation_id: event_id,
-            actor: serde_json::to_value(Actor::of(&operator.subject)).ok(),
+            actor: serde_json::to_value(actor).ok(),
             data: Some(data),
             ..office::Event::default()
         };
@@ -851,6 +904,47 @@ impl Inner {
             Ok(()) => self.changed.notify_waiters(),
             Err(e) => eprintln!("agentux-command: audit {event_type} in {org}: {e}"),
         }
+    }
+
+    /// A node answered a catalog delivery: what it holds now, and the audit
+    /// trail's record of it.
+    async fn catalog_delivered(&self, delivery: &catalogs::Delivery) {
+        if delivery.status == "applied" {
+            self.registry.set_applied_catalog(
+                &delivery.node_id,
+                &delivery.organization_id,
+                json!({
+                    "organizationId": delivery.organization_id,
+                    "applyRevision": delivery.apply_revision,
+                    "catalogVersion": delivery.catalog_version,
+                    "sha256": delivery.sha256,
+                }),
+            );
+        }
+        let mut data = json!({
+            "nodeId": delivery.node_id,
+            "catalogVersion": delivery.catalog_version,
+            "applyRevision": delivery.apply_revision,
+            "sha256": delivery.sha256,
+            "commandId": delivery.command_id,
+            "status": delivery.status,
+        });
+        if delivery.conflicts.as_array().is_some_and(|c| !c.is_empty()) {
+            data["conflicts"] = delivery.conflicts.clone();
+        }
+        if let Some(code) = delivery.error.as_ref().and_then(|e| e.get("code")) {
+            data["code"] = code.clone();
+        }
+        self.audit_as(
+            &delivery.organization_id,
+            "catalog.delivery",
+            Actor {
+                kind: "service".into(),
+                id: "agentux-command".into(),
+            },
+            data,
+        )
+        .await;
     }
 
     /// The mission engine over this server's stores.
@@ -1270,6 +1364,279 @@ fn node_command_params(
         ("occurredAt".into(), json!(crate::now_rfc3339())),
         ("commandInstanceId".into(), json!(state.instance)),
     ])
+}
+
+/// Sends a node the organization's catalog in force, in the background,
+/// if it accepted `organization.catalog.v1` and does not hold it yet.
+fn schedule_catalog_delivery(state: Arc<Inner>, organization_id: String, node_id: String) {
+    tokio::spawn(deliver_catalog(state, organization_id, node_id));
+}
+
+/// Sends the catalog in force to every node of `organization_id` that can
+/// take it.
+fn schedule_catalog_deliveries(state: &Arc<Inner>, organization_id: &str) {
+    for node in state.registry.list() {
+        if node.organization_id == organization_id {
+            schedule_catalog_delivery(state.clone(), organization_id.into(), node.id);
+        }
+    }
+}
+
+/// One `catalog.apply` to one node (command#57, protocol ADR 0021): what to
+/// send is decided under [`Inner::catalog_decisions`], recorded with a
+/// revision above any the node holds, sent, and its answer recorded and
+/// audited. A node without the capability, or not connected, is sent
+/// nothing now; it is sent the catalog when it connects.
+async fn deliver_catalog(s: Arc<Inner>, organization_id: String, node_id: String) {
+    let Some(node) = s
+        .registry
+        .get(&node_id)
+        .filter(|node| node.organization_id == organization_id)
+    else {
+        return;
+    };
+    if !node
+        .accepted_capabilities
+        .iter()
+        .any(|c| c == catalogs::CAPABILITY)
+        || !s.hub.connected(&node_id)
+    {
+        return;
+    }
+    let decided = {
+        let _deciding = s.catalog_decisions.lock().await;
+        let current = s.catalogs.current(&organization_id).await;
+        let delivery = s.catalogs.delivery(&organization_id, &node_id).await;
+        match (current, delivery) {
+            (Ok(Some(current)), Ok(delivery)) => {
+                let applied = catalogs::Applied::from_node(&node);
+                match catalogs::next(&current, applied.as_ref(), delivery.as_ref(), Utc::now()) {
+                    catalogs::Next::Applied | catalogs::Next::Wait => None,
+                    catalogs::Next::Send { above } => {
+                        let command_id = format!("catalog-{}", random_hex(12));
+                        match s
+                            .catalogs
+                            .begin(&node_id, &current, &command_id, above, Utc::now())
+                            .await
+                        {
+                            Ok(revision) => Some((current, revision, command_id)),
+                            Err(e) => {
+                                eprintln!("agentux-command: catalog: {node_id}: {e}");
+                                None
+                            }
+                        }
+                    }
+                }
+            }
+            (Ok(None), _) => None,
+            (Err(e), _) | (_, Err(e)) => {
+                eprintln!("agentux-command: catalog: {node_id} in {organization_id}: {e}");
+                None
+            }
+        }
+    };
+    let Some((current, revision, command_id)) = decided else {
+        return;
+    };
+    let mut params = Map::new();
+    for (key, value) in [
+        ("protocolVersion", json!("v1")),
+        ("organizationId", json!(organization_id)),
+        ("nodeId", json!(node_id)),
+        ("messageId", json!(command_id)),
+        ("commandId", json!(command_id)),
+        (
+            "occurredAt",
+            json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        ),
+        ("commandInstanceId", json!(s.instance)),
+        ("applyRevision", json!(revision)),
+        ("catalogVersion", json!(current.catalog_version)),
+        ("sha256", json!(current.sha256)),
+        ("content", json!(current.content)),
+    ] {
+        params.insert(key.into(), value);
+    }
+    let answer = tokio::time::timeout(
+        COMMAND_TIMEOUT,
+        s.hub.send(&node_id, "catalog.apply", params),
+    )
+    .await;
+    let (status, conflicts, failure) = match &answer {
+        Ok(Ok(answer)) => catalogs::outcome(answer),
+        Ok(Err(e)) => (
+            "unreachable",
+            json!([]),
+            Some(json!({"message": e.to_string(), "retryable": true})),
+        ),
+        Err(_) => (
+            "unreachable",
+            json!([]),
+            Some(json!({"message": "the node did not answer in time", "retryable": true})),
+        ),
+    };
+    match s
+        .catalogs
+        .finish(
+            &organization_id,
+            &node_id,
+            &command_id,
+            status,
+            conflicts,
+            failure,
+            Utc::now(),
+        )
+        .await
+    {
+        Ok(Some(delivery)) => s.catalog_delivered(&delivery).await,
+        Ok(None) => {}
+        Err(e) => eprintln!("agentux-command: catalog: {node_id} in {organization_id}: {e}"),
+    }
+}
+
+/// Makes `definition`'s catalog section the one in force, unless it is
+/// already (a publication that left the catalog as it was assigns nothing;
+/// a rollback to the section in force is refused by its caller).
+async fn assign_catalog(
+    s: &Arc<Inner>,
+    operator: &Principal,
+    definition: &definitions::Definition,
+    reason: &str,
+) -> Result<Option<catalogs::Assignment>, String> {
+    let organization_id = &definition.organization_id;
+    let section = catalogs::section(&definition.document);
+    let current = s.catalogs.current(organization_id).await?;
+    let unchanged = match &current {
+        Some(current) => current.section == section,
+        None => section.is_null(),
+    };
+    if unchanged {
+        return Ok(None);
+    }
+    let assigned = s
+        .catalogs
+        .assign(catalogs::Assignment::of(
+            organization_id,
+            definition.definition_version,
+            section,
+            reason,
+            &Actor::of(&operator.subject),
+            Utc::now(),
+        ))
+        .await?;
+    let (nodes, unsupported): (Vec<_>, Vec<_>) = s
+        .registry
+        .list()
+        .into_iter()
+        .filter(|node| &node.organization_id == organization_id)
+        .partition(|node| {
+            node.accepted_capabilities
+                .iter()
+                .any(|c| c == catalogs::CAPABILITY)
+        });
+    s.audit(
+        organization_id,
+        "catalog.assigned",
+        operator,
+        json!({
+            "catalogVersion": assigned.catalog_version,
+            "assignment": assigned.assignment,
+            "sha256": assigned.sha256,
+            "reason": reason,
+            "nodes": nodes.iter().map(|n| &n.id).collect::<Vec<_>>(),
+            "unsupportedNodes": unsupported.iter().map(|n| &n.id).collect::<Vec<_>>(),
+        }),
+    )
+    .await;
+    schedule_catalog_deliveries(s, organization_id);
+    Ok(Some(assigned))
+}
+
+/// The organization's catalog in force and where each node stands
+/// (command#57).
+async fn organization_catalog(
+    State(s): AppState,
+    Path(org): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(denied) = operator_in(&s, &headers, &org, auth::ORGANIZATION_READ).await {
+        return *denied;
+    }
+    let current = match s.catalogs.current(&org).await {
+        Ok(current) => current,
+        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, &e),
+    };
+    let deliveries = match s.catalogs.deliveries(&org).await {
+        Ok(list) => list,
+        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, &e),
+    };
+    let nodes: Vec<Value> = s
+        .registry
+        .list()
+        .into_iter()
+        .filter(|node| node.organization_id == org)
+        .map(|node| {
+            let capable = node
+                .accepted_capabilities
+                .iter()
+                .any(|c| c == catalogs::CAPABILITY);
+            let applied = catalogs::Applied::from_node(&node);
+            let delivery = deliveries.iter().find(|d| d.node_id == node.id);
+            json!({
+                "nodeId": node.id,
+                "capability": capable,
+                "connected": s.hub.connected(&node.id),
+                "status": catalogs::node_status(capable, current.as_ref(), applied.as_ref(), delivery),
+                "appliedCatalog": node.applied_catalog,
+                "delivery": delivery,
+            })
+        })
+        .collect();
+    reply(
+        StatusCode::OK,
+        json!({"organizationId": org, "current": current, "nodes": nodes}),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CatalogRollback {
+    definition_version: i64,
+}
+
+/// Puts an earlier published version's catalog back in force: a new
+/// assignment, which nodes get as a newer revision.
+async fn rollback_catalog(
+    State(s): AppState,
+    Path(org): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let operator = match operator_in(&s, &headers, &org, auth::ORGANIZATION_PUBLISH).await {
+        Ok(p) => p,
+        Err(denied) => return *denied,
+    };
+    let Some(request) = parse::<CatalogRollback>(&body, 1 << 10) else {
+        return error(StatusCode::BAD_REQUEST, "definitionVersion is required");
+    };
+    let definition = match s.definitions.get(&org, request.definition_version).await {
+        Ok(definition) if definition.status == "published" => definition,
+        Ok(_) => {
+            return error(
+                StatusCode::CONFLICT,
+                "only a published version's catalog can be put back",
+            );
+        }
+        Err(e) => return definition_error(e),
+    };
+    match assign_catalog(&s, &operator, &definition, "rollback").await {
+        Ok(Some(assigned)) => reply(StatusCode::OK, json!({"current": assigned})),
+        Ok(None) => error(
+            StatusCode::CONFLICT,
+            "that version's catalog is the one in force",
+        ),
+        Err(e) => error(StatusCode::SERVICE_UNAVAILABLE, &e),
+    }
 }
 
 fn schedule_node_resume(state: Arc<Inner>, organization_id: String, node_id: String) {
@@ -1862,6 +2229,7 @@ async fn message(State(s): AppState, headers: HeaderMap, body: Bytes) -> Respons
                     );
                 }
                 s.apply(&body, accepted_capabilities.clone());
+                schedule_catalog_delivery(s.clone(), organization_id.clone(), p.node_id.clone());
             } else if protocol::is_event(&message.method) {
                 match accept_node_event(s.clone(), &body, &message, &organization_id, &p.node_id)
                     .await
@@ -1945,6 +2313,11 @@ async fn connect(
             };
             let resume_state = state.clone();
             let on_connected = move || {
+                schedule_catalog_delivery(
+                    resume_state.clone(),
+                    resume_organization.clone(),
+                    resume_node.clone(),
+                );
                 schedule_node_resume(resume_state, resume_organization, resume_node);
             };
             state
@@ -2040,6 +2413,12 @@ async fn command(
             "a known node command method and JSON params are required",
         );
     };
+    if request.method == "catalog.apply" {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "catalogs are published with the organization's definition and delivered by Command (/v1/organizations/{org}/catalog)",
+        );
+    }
     if request.method == "artifact.get" {
         return error(
             StatusCode::BAD_REQUEST,
@@ -3203,6 +3582,11 @@ async fn publish_definition(
     if let Err(e) = s.office.apply_event(event).await {
         eprintln!(
             "agentux-command: definition {org} v{version} published, but the Office projection did not take it: {e}"
+        );
+    }
+    if let Err(e) = assign_catalog(&s, &operator, &published, "published").await {
+        eprintln!(
+            "agentux-command: definition {org} v{version} published, but its catalog was not assigned: {e}"
         );
     }
     s.changed.notify_waiters();

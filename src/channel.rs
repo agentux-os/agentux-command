@@ -35,6 +35,9 @@ pub struct Response {
 pub struct RpcError {
     pub code: i64,
     pub message: String,
+    /// The node's `error.data` (a refused `catalog.apply`'s code).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<Value>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
