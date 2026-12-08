@@ -15,7 +15,7 @@ RUN test -n "$CORE_VERSION" \
  && useradd --create-home dev
 # Command may start runs here; everything else keeps the default policy.
 RUN mkdir -p /etc/agentux && printf 'commands:\n  run.start: allow\n' > /etc/agentux/node-policy.yaml
-COPY entry.sh /usr/local/bin/agentux-node-entry
+COPY --chmod=755 entry.sh /usr/local/bin/agentux-node-entry
 USER dev
 WORKDIR /home/dev
 # The node's identity, outbox and runs survive a container restart.
