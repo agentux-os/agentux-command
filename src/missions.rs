@@ -569,7 +569,14 @@ impl Engine {
         }
         let actor = serde_json::to_value(actor).ok();
         self.announce(&run, "mission.run.started", actor).await;
-        self.advance(run, nodes).await
+        let run_id = run.run_id.clone();
+        match self.advance(run, nodes).await {
+            // The run exists and a scheduler tick moved it first: it is that
+            // tick's to drive now. Answer with the run as stored, so a caller
+            // never takes a created run for a failed start and retries it.
+            Err(Error::Conflict) => self.store.get(org, &run_id).await,
+            other => other,
+        }
     }
 
     /// Saves the next revision of `run` and announces it as `event_type`.

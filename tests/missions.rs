@@ -322,6 +322,67 @@ async fn a_pending_run_start_is_reserved_from_concurrent_scheduler_ticks() {
     assert_eq!(run.steps["implement"].status, "waiting");
 }
 
+/// Runs in memory, where another writer saves each run once just before the
+/// engine's first save of it: a scheduler tick that advanced the new run first.
+struct TickedFirst {
+    inner: missions::Memory,
+    raced: Mutex<bool>,
+}
+
+#[async_trait]
+impl missions::Store for TickedFirst {
+    async fn insert(&self, run: &missions::Run) -> Result<bool, missions::Error> {
+        self.inner.insert(run).await
+    }
+    async fn get(&self, org: &str, run_id: &str) -> Result<missions::Run, missions::Error> {
+        self.inner.get(org, run_id).await
+    }
+    async fn list(&self, org: &str) -> Result<Vec<missions::Run>, missions::Error> {
+        self.inner.list(org).await
+    }
+    async fn save(&self, run: &missions::Run) -> Result<(), missions::Error> {
+        if !std::mem::replace(&mut *self.raced.lock().unwrap(), true) {
+            let mut theirs = self.inner.get(&run.organization_id, &run.run_id).await?;
+            theirs.revision += 1;
+            theirs.run_at = Some(Utc::now() + chrono::Duration::seconds(60));
+            self.inner.save(&theirs).await?;
+        }
+        self.inner.save(run).await
+    }
+    async fn active(&self, org: Option<&str>) -> Result<Vec<missions::Run>, missions::Error> {
+        self.inner.active(org).await
+    }
+}
+
+#[tokio::test]
+async fn a_start_that_loses_its_first_save_to_a_tick_answers_with_the_created_run() {
+    let defs = Arc::new(definitions::Memory::default());
+    defs.draft("acme", definition("acme"), &ana(), Utc::now())
+        .await
+        .unwrap();
+    defs.publish("acme", 1, &ana(), Utc::now()).await.unwrap();
+    let runs = Arc::new(TickedFirst {
+        inner: missions::Memory::default(),
+        raced: Mutex::new(false),
+    });
+    let engine = Engine::new(runs.clone(), defs, Arc::new(office::Store::new()));
+    let node = Scripted::online();
+
+    let run = engine
+        .start("acme", input(), &ana(), &node)
+        .await
+        .expect("the run was created, so starting it succeeded");
+
+    let stored = missions::Store::list(&*runs, "acme").await.unwrap();
+    assert_eq!(stored.len(), 1, "one run, nothing for a caller to retry");
+    assert_eq!(stored[0].run_id, run.run_id);
+    assert_eq!(run.revision, stored[0].revision, "answered as stored");
+    assert!(
+        node.sent("run.start").is_empty(),
+        "the loser dispatches nothing"
+    );
+}
+
 #[tokio::test]
 async fn a_run_waits_for_a_node_and_retries_a_refused_step() {
     let w = world().await;

@@ -112,13 +112,8 @@ create_runs() {
     local count=$1 file=$2
     : >"$file"
     for _ in $(seq 1 "$count"); do
-        # 409 "the run changed meanwhile; try again": Command asks to retry.
-        for attempt in 1 2 3 4 5; do
-            api POST "/v1/organizations/$org/runs" '{"missionId":"ship","repository":"https://example.invalid/acme/app.git","prompt":"benchmark"}'
-            [ "$code" = 409 ] || break
-            echo conflict >>"$work/run-conflicts"
-            sleep "0.$attempt"
-        done
+        # No retry: a run that was created must answer 201 (#96).
+        api POST "/v1/organizations/$org/runs" '{"missionId":"ship","repository":"https://example.invalid/acme/app.git","prompt":"benchmark"}'
         expect 201 "creating a mission run"
         jq -r .runId <<<"$body" >>"$file"
     done
@@ -258,7 +253,6 @@ printf '%s\n' "${levels[@]}" | jq -s \
     --arg podman "$(podman --version)" \
     --arg postgres "$(podman exec agentux-command-postgres psql -XAtq -U agentux -d agentux -c 'SHOW server_version')" \
     --arg shared "$(podman exec agentux-command-postgres psql -XAtq -U agentux -d agentux -c 'SHOW shared_buffers')" \
-    --argjson conflicts "$(cat "$work/run-conflicts" 2>/dev/null | wc -l)" \
     --argjson overload "$overload_json" --argjson api "$p99_api_ms" --argjson ingest "$p99_ingest_ms" '
     def met: all(.scenarios[]; .errors == 0 and (.incomplete | not)
         and (.p99 != null) and .p99 <= (if .name == "event_ingestion" or .name == "heartbeats" then $ingest else $api end));
@@ -269,7 +263,6 @@ printf '%s\n' "${levels[@]}" | jq -s \
      host: {kernel: $kernel, arch: $arch, cpu: $cpu, cores: $cores, memory: $memory, podman: $podman,
             postgres: $postgres, sharedBuffers: $shared},
      criteria: {errors: 0, p99IngestMs: $ingest, p99ApiMs: $api},
-     runCreateConflicts: $conflicts,
      steps: .,
      qualified: ([.[] | select(met)] | last | if . == null then null else
         {concurrency, throughput: (.scenarios | map({key: .name, value: .throughput}) | from_entries)} end),
