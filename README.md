@@ -50,13 +50,14 @@ That contract is defined in [AgentUX Protocol](https://github.com/agentux-os/age
 - Node enrollment, approval/revocation, health and harness telemetry, plus authenticated remote commands
 - Organization-scoped event history, replay, live streams, audit export and Office projections for runs, approvals, artifacts and node status
 - Organization cost and incident aggregates over a time window, by node, harness, mission or outcome, from reported values only ([docs/aggregates.md](docs/aggregates.md))
+- Notification channels per organization (Slack, Microsoft Teams, e-mail, signed webhooks) with routing, quiet hours and digests, and approvals decided from a message through signed, single-use links ([docs/notifications.md](docs/notifications.md))
 - OIDC operator sessions and capability-checked Console and Office access
 - Durable one-time and recurring mission schedules with timezone-aware cron, missed-run and overlap policies, firing history, and run links
 - Requirement-aware node placement: missions can require agent CLIs, and runs go to the least busy ready node that reports them (see [Missions](#missions))
 
 ## Planned capabilities
 
-- **Approval decisions through messaging channels** ([#59](https://github.com/agentux-os/agentux-command/issues/59)) and **organization-shared tool catalogs and policies** ([#57](https://github.com/agentux-os/agentux-command/issues/57)).
+- **Organization-shared tool catalogs and policies** ([#57](https://github.com/agentux-os/agentux-command/issues/57)).
 
 ## Non-goals
 

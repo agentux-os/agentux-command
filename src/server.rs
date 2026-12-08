@@ -112,6 +112,9 @@ struct Inner {
     metrics_token: Option<String>,
     event_sink_configured: bool,
     event_retention_enabled: bool,
+    /// Where organizations' notification channels are sent (command#59),
+    /// when Command keeps its state in a database.
+    notify_sender: Option<Arc<dyn crate::notify::channels::Sender>>,
 }
 
 /// A Command server, configured with the `with_*` methods, served by
@@ -173,6 +176,7 @@ impl Handler {
                 metrics_token: None,
                 event_sink_configured: false,
                 event_retention_enabled: false,
+                notify_sender: None,
             },
         }
     }
@@ -216,6 +220,13 @@ impl Handler {
         if let Some(pool) = &self.inner.database {
             crate::outbox::Delivery::new(pool.clone(), sink).spawn(Duration::from_secs(2));
         }
+        self
+    }
+
+    /// Sends organizations' notifications through `sender` (needs the
+    /// database; the worker starts with [`Handler::router`]).
+    pub fn notify_through(mut self, sender: Arc<dyn crate::notify::channels::Sender>) -> Self {
+        self.inner.notify_sender = Some(sender);
         self
     }
 
@@ -337,6 +348,36 @@ impl Handler {
         let state = Arc::new(self.inner);
         // Runs that are due move on their own (a retry, a check on a node);
         // the loop ends with the server.
+        if let (Ok(_), Some(pool), Some(sender)) = (
+            tokio::runtime::Handle::try_current(),
+            &state.database,
+            &state.notify_sender,
+        ) {
+            let weak = Arc::downgrade(&state);
+            let presence: crate::notify::worker::PresenceSource = Arc::new(move |now| {
+                let Some(s) = weak.upgrade() else {
+                    return Vec::new();
+                };
+                s.registry
+                    .list()
+                    .into_iter()
+                    .map(|node| crate::notify::worker::Presence {
+                        presence: node.presence_at(now).to_string(),
+                        organization_id: node.organization_id,
+                        node_id: node.id,
+                        last_seen_at: node.last_seen_at,
+                    })
+                    .collect()
+            });
+            crate::notify::worker::Worker::new(
+                pool.clone(),
+                state.definitions.clone(),
+                sender.clone(),
+                &state.public_url,
+                presence,
+            )
+            .spawn(Duration::from_secs(5));
+        }
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let weak = Arc::downgrade(&state);
             runtime.spawn(async move {
@@ -371,6 +412,10 @@ impl Handler {
             .route("/v1/protocol/messages", post(message))
             .route("/v1/office/projection", get(projection))
             .route("/v1/approvals/{approval}/resolve", post(resolve_approval))
+            .route(
+                "/v1/approval-links/{token}",
+                get(approval_link_page).post(approval_link_decide),
+            )
             .route(
                 "/v1/service-tokens",
                 get(list_service_tokens).post(issue_service_token),
@@ -2365,16 +2410,265 @@ async fn resolve_approval(
             "this gate is human-required: a person decides it, not a service token",
         );
     }
-    let (org, decision, decider) = (
-        request.organization_id.clone(),
-        request.decision.clone(),
-        request.actor.clone(),
-    );
     // The approval is scoped to the request's organization, so deciding
     // needs the capability there.
     if !operator.can(&request.organization_id, auth::APPROVAL_DECIDE) {
         return forbidden(auth::APPROVAL_DECIDE, &request.organization_id);
     }
+    request.channel = Some(json!({"kind": "command"}));
+    decide(&s, &approval_id, request).await
+}
+
+fn html_escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+/// A small HTML page for people who open an action link. It keeps the
+/// link's token to itself: no referrer, no framing, no caching.
+fn link_page(status: StatusCode, title: &str, body: &str) -> Response {
+    let html = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\">\
+<title>{title} · AgentUX Command</title><style>body{{font:16px system-ui,sans-serif;max-width:36rem;margin:3rem auto;padding:0 1rem;color:#1d1d1f}}\
+button{{font:inherit;padding:.6rem 1.2rem;border-radius:.4rem;border:1px solid #888;cursor:pointer}}.facts{{color:#555}}</style></head>\
+<body><h1>{title}</h1>{body}</body></html>",
+        title = html_escape(title),
+    );
+    let mut response = (status, html).into_response();
+    let headers = response.headers_mut();
+    for (name, value) in [
+        (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+        (header::CACHE_CONTROL, "no-store"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    ] {
+        headers.insert(name, HeaderValue::from_static(value));
+    }
+    response
+}
+
+fn unavailable_link() -> Response {
+    link_page(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Try again",
+        "<p>Command cannot check this link right now.</p>",
+    )
+}
+
+fn refused_link(refusal: crate::notify::links::Refusal) -> Response {
+    use crate::notify::links::Refusal;
+    let status = match refusal {
+        Refusal::Unknown => StatusCode::NOT_FOUND,
+        Refusal::Expired | Refusal::Used => StatusCode::GONE,
+    };
+    link_page(
+        status,
+        "Link not usable",
+        &format!("<p>{}</p>", refusal.message()),
+    )
+}
+
+/// The signed-in person who opened an action link: links are for people,
+/// so only an operator's session counts, not a bearer token.
+async fn link_operator(
+    s: &Arc<Inner>,
+    headers: &HeaderMap,
+    token: &str,
+) -> Result<auth::Principal, Box<Response>> {
+    if let Some(cookie) = session_cookie(headers)
+        && let Some(principal) = s.sessions.resolve(cookie, Utc::now()).await
+    {
+        return Ok(principal);
+    }
+    if s.oidc.is_some() {
+        let back = format!("/v1/approval-links/{token}");
+        let mut login = url::Url::parse("http://command.invalid/v1/auth/login").expect("a URL");
+        login.query_pairs_mut().append_pair("returnTo", &back);
+        let location = format!("{}?{}", login.path(), login.query().unwrap_or_default());
+        return Err(Box::new(redirect(&location, None)));
+    }
+    Err(Box::new(link_page(
+        StatusCode::UNAUTHORIZED,
+        "Sign in first",
+        "<p>Sign in to AgentUX Command, then open this link again.</p>",
+    )))
+}
+
+/// The link, and the operator allowed to use it, or the page that says why
+/// not. Nothing about the approval is shown before both are known.
+async fn usable_link(
+    s: &Arc<Inner>,
+    headers: &HeaderMap,
+    token: &str,
+) -> Result<(crate::notify::links::Link, auth::Principal), Box<Response>> {
+    let Some(pool) = &s.database else {
+        return Err(Box::new(refused_link(
+            crate::notify::links::Refusal::Unknown,
+        )));
+    };
+    let client = pool.get().await.map_err(|_| Box::new(unavailable_link()))?;
+    let link = match crate::notify::links::find(&client, token, Utc::now()).await {
+        Ok(Ok(link)) => link,
+        Ok(Err(refusal)) => return Err(Box::new(refused_link(refusal))),
+        Err(_) => return Err(Box::new(unavailable_link())),
+    };
+    let operator = link_operator(s, headers, token).await?;
+    if !operator.can(&link.organization_id, auth::APPROVAL_DECIDE) {
+        return Err(Box::new(link_page(
+            StatusCode::FORBIDDEN,
+            "Not allowed",
+            "<p>Your account cannot decide approvals in this organization.</p>",
+        )));
+    }
+    Ok((link, operator))
+}
+
+/// What an action link opens: the decision to confirm. Following the link
+/// (as mail scanners do) decides nothing.
+async fn approval_link_page(
+    State(s): AppState,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let (link, _) = match usable_link(&s, &headers, &token).await {
+        Ok(found) => found,
+        Err(page) => return *page,
+    };
+    let approval = s
+        .office
+        .get_projection(&link.organization_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|p| {
+            p.approvals
+                .into_iter()
+                .find(|a| a.get("id").and_then(Value::as_str) == Some(link.approval_id.as_str()))
+        });
+    let field = |key: &str| {
+        approval
+            .as_ref()
+            .and_then(|a| a.get(key))
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string()
+    };
+    if !matches!(field("status").as_str(), "" | "pending") {
+        return link_page(
+            StatusCode::CONFLICT,
+            "Already decided",
+            "<p>This approval has already been decided.</p><p><a href=\"/office/\">Open in Office</a></p>",
+        );
+    }
+    let verb = if link.decision == "approved" {
+        "Approve"
+    } else {
+        "Reject"
+    };
+    let title = match field("title") {
+        t if t.is_empty() => "this held step".to_string(),
+        t => t,
+    };
+    link_page(
+        StatusCode::OK,
+        &format!("{verb}?"),
+        &format!(
+            "<p>{}</p><p class=\"facts\">Organization {} · run {} · from {}</p>\
+<form method=\"post\"><button type=\"submit\">{verb}</button></form>\
+<p><a href=\"/office/\">Open in Office</a> to see the full context first.</p>",
+            html_escape(&title),
+            html_escape(&link.organization_id),
+            html_escape(&field("runId")),
+            html_escape(&link.channel_kind),
+        ),
+    )
+}
+
+/// Decides through an action link: once, as the signed-in operator, with
+/// their capability checked before the link is spent.
+async fn approval_link_decide(
+    State(s): AppState,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    // The same-origin layer already refused a post from another site: only
+    // this server's own confirmation page posts here.
+    let (_, operator) = match usable_link(&s, &headers, &token).await {
+        Ok(found) => found,
+        Err(page) => return *page,
+    };
+    let Some(pool) = &s.database else {
+        return refused_link(crate::notify::links::Refusal::Unknown);
+    };
+    let Ok(mut client) = pool.get().await else {
+        return unavailable_link();
+    };
+    let link =
+        match crate::notify::links::consume(&mut client, &token, &operator.subject, Utc::now())
+            .await
+        {
+            Ok(Ok(link)) => link,
+            Ok(Err(refusal)) => return refused_link(refusal),
+            Err(_) => return unavailable_link(),
+        };
+    drop(client);
+    let actor = Actor::of(&operator.subject);
+    let request = ResolutionRequest {
+        organization_id: link.organization_id.clone(),
+        decision: link.decision.clone(),
+        reason: String::new(),
+        idempotency_key: format!("link-{}", &crate::notify::links::hash(&token)[..32]),
+        actor: serde_json::to_value(&actor).ok(),
+        channel: Some(json!({"kind": link.channel_kind, "id": link.channel_id})),
+    };
+    let response = decide(&s, &link.approval_id, request).await;
+    let verb = if link.decision == "approved" {
+        "Approved"
+    } else {
+        "Rejected"
+    };
+    match response.status() {
+        StatusCode::OK => link_page(
+            StatusCode::OK,
+            verb,
+            "<p>Your decision was recorded.</p><p><a href=\"/office/\">Open in Office</a></p>",
+        ),
+        StatusCode::CONFLICT => link_page(
+            StatusCode::CONFLICT,
+            "Already decided",
+            "<p>This approval had already been decided.</p><p><a href=\"/office/\">Open in Office</a></p>",
+        ),
+        StatusCode::FORBIDDEN => link_page(
+            StatusCode::FORBIDDEN,
+            "Not allowed",
+            "<p>This approval cannot be decided this way.</p>",
+        ),
+        status => link_page(
+            status,
+            "Not recorded",
+            "<p>The decision could not be recorded, and this link is spent. Decide in <a href=\"/office/\">Office</a>.</p>",
+        ),
+    }
+}
+
+/// Records a decision the caller may make, advances the mission waiting on
+/// it, and sends a node's own approval back to the node: the same for a
+/// decision made in Office, the console, the API or a channel's link.
+async fn decide(s: &Arc<Inner>, approval_id: &str, request: ResolutionRequest) -> Response {
+    let approval_id = approval_id.to_string();
+    let engine = s.engine();
+    let (org, decision, decider) = (
+        request.organization_id.clone(),
+        request.decision.clone(),
+        request.actor.clone(),
+    );
     // A node's own approval (a tool call, a plan) goes back to that node.
     let node_approval = s
         .office
@@ -2399,7 +2693,7 @@ async fn resolve_approval(
     if let Ok(response) = &resolved {
         if !response.idempotent_replay
             && let Err(e) = engine
-                .decided(&org, &approval_id, &decision, decider, &NodesVia(&s))
+                .decided(&org, &approval_id, &decision, decider, &NodesVia(s))
                 .await
         {
             eprintln!("agentux-command: missions: {e}");
@@ -2412,7 +2706,7 @@ async fn resolve_approval(
             if let Some(approval) = node_approval
                 && !response.idempotent_replay
             {
-                body["delivery"] = deliver(&s, &org, &approval, &decision, &reason, &key).await;
+                body["delivery"] = deliver(s, &org, &approval, &decision, &reason, &key).await;
             }
             reply(StatusCode::OK, body)
         }

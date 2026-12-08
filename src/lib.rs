@@ -12,6 +12,7 @@ pub mod enroll;
 pub mod metrics;
 pub mod missions;
 pub mod nodes;
+pub mod notify;
 pub mod office;
 pub mod oidc;
 pub mod outbox;
