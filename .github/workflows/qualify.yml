@@ -43,6 +43,10 @@ jobs:
        github.event.workflow_run.event == 'push')
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    outputs:
+      image: ${{ steps.what.outputs.image }}
+      previous: ${{ steps.what.outputs.previous }}
+      release: ${{ steps.what.outputs.release }}
     permissions:
       contents: write
       pull-requests: read
@@ -115,3 +119,68 @@ jobs:
           [ -f "$results/qualification.json" ] || { echo "::error::no qualification results"; exit 1; }
           tar -czf "$RUNNER_TEMP/qualification-logs.tar.gz" -C "$results" logs
           gh release upload "$RELEASE" "$results/qualification.json" "$RUNNER_TEMP/qualification-logs.tar.gz" --clobber -R "$GITHUB_REPOSITORY"
+
+  benchmark:
+    # The capacity benchmark (qualification/benchmark.sh, CI profile) on the
+    # same kind of runner, after the image qualified, compared with the
+    # previous release's results when it has them (command#52).
+    needs: qualify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.event.pull_request.head.sha || github.sha }}
+      - name: The previous release's results
+        id: baseline
+        env:
+          PREVIOUS: ${{ needs.qualify.outputs.previous }}
+        run: |
+          tag=v${PREVIOUS##*:}
+          if [ -n "$PREVIOUS" ] && gh release download "$tag" -R "$GITHUB_REPOSITORY" -p benchmark.json -D "$RUNNER_TEMP/baseline" 2>/dev/null; then
+            echo "file=$RUNNER_TEMP/baseline/benchmark.json" >> "$GITHUB_OUTPUT"
+            echo "comparing with $tag"
+          else
+            echo "no benchmark results for ${PREVIOUS:-a previous release}: nothing to compare with"
+          fi
+      - name: Benchmark
+        env:
+          IMAGE: ${{ needs.qualify.outputs.image }}
+          BASELINE: ${{ steps.baseline.outputs.file }}
+        run: |
+          args=(--image "$IMAGE" --profile ci --out "$RUNNER_TEMP/benchmark")
+          [ -z "$BASELINE" ] || args+=(--baseline "$BASELINE")
+          bash qualification/benchmark.sh "${args[@]}"
+      - name: Summary
+        if: always()
+        run: |
+          results="$RUNNER_TEMP/benchmark/results"
+          [ -f "$results/benchmark.json" ] || exit 0
+          {
+            echo "### Capacity benchmark"
+            jq -r '"Qualified concurrency on this runner: \(.qualified.concurrency // "none") (criteria: no errors, p99 ≤ \(.criteria.p99ApiMs) ms reads, ≤ \(.criteria.p99IngestMs) ms ingestion)", "",
+                   "| Concurrency | Scenario | req/s | p50 ms | p95 ms | p99 ms | errors |", "|---|---|---|---|---|---|---|",
+                   (.steps[] | .concurrency as $c | .scenarios[] | "| \($c) | \(.name) | \(.throughput) | \(.p50) | \(.p95) | \(.p99) | \(.errors) |"),
+                   "", "Overload (\(.overload.concurrency)): \(if .overload.passed then "passed" else "FAILED" end), ready again after \(.overload.readyAgainAfterSeconds)s, RSS max \(.overload.command.rssBytesMax / 1048576 | floor) MiB"' "$results/benchmark.json"
+            [ ! -f "$results/comparison.md" ] || { echo; cat "$results/comparison.md"; }
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark
+          path: ${{ runner.temp }}/benchmark/results
+          if-no-files-found: warn
+          retention-days: 90
+      - name: Attach the results to the release
+        if: always() && needs.qualify.outputs.release != ''
+        env:
+          RELEASE: ${{ needs.qualify.outputs.release }}
+        run: |
+          results="$RUNNER_TEMP/benchmark/results"
+          [ -f "$results/benchmark.json" ] || { echo "::error::no benchmark results"; exit 1; }
+          gh release upload "$RELEASE" "$results/benchmark.json" --clobber -R "$GITHUB_REPOSITORY"
