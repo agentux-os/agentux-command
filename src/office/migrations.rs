@@ -70,7 +70,14 @@ const FILES: &[(&str, &str)] = &[
         "016_node_checkpoint_acknowledgements.sql",
         include_str!("../../migrations/016_node_checkpoint_acknowledgements.sql"),
     ),
+    (
+        "017_office_aggregates.sql",
+        include_str!("../../migrations/017_office_aggregates.sql"),
+    ),
 ];
+
+/// The migration whose tables are folded from the retained event log.
+const AGGREGATES_MIGRATION: i32 = 17;
 
 pub(crate) struct Migration {
     pub version: i32,
@@ -141,6 +148,9 @@ pub async fn migrate(client: &mut Client) -> Result<(), Error> {
             tx.batch_execute(item.sql)
                 .await
                 .map_err(|e| fail("execute", e))?;
+            if item.version == AGGREGATES_MIGRATION {
+                super::postgres::backfill_aggregates(&tx).await?;
+            }
             tx.execute(
                 "INSERT INTO command_schema_migrations (version, name) VALUES ($1, $2)",
                 &[&item.version, &item.name],
@@ -161,7 +171,7 @@ mod tests {
     fn versions_are_ordered_and_start_at_one() {
         assert_eq!(
             migration_versions(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17]
         );
     }
 

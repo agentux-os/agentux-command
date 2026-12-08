@@ -14,7 +14,7 @@ use tokio_postgres::types::Json;
 use super::{
     CheckpointReceipt, Error, Event, Logged, NodeCheckpoint, NodeEvent, NodeEventReceipt,
     OfficeRepository, PendingCheckpointAck, Projection, Replay, ResolutionRequest,
-    ResolutionResponse, apply_projection_event, empty_projection, migrate, prepare,
+    ResolutionResponse, aggregates, apply_projection_event, empty_projection, migrate, prepare,
     stamp_definition, validate_event, validate_resolution,
 };
 use crate::now_rfc3339;
@@ -238,6 +238,7 @@ pub async fn append_event(
     .await
     .map_err(storage("advance office event cursor"))?;
     apply_projection_event(&mut projection, &event)?;
+    fold_aggregates(tx, &event).await?;
     if event.event_type == "approval.requested" {
         let approval = event.data.clone().unwrap_or(Value::Null);
         let approval_id = approval
@@ -254,6 +255,114 @@ pub async fn append_event(
     }
     save_projection(tx, &projection).await?;
     Ok(true)
+}
+
+async fn save_run_fact(
+    tx: &tokio_postgres::Transaction<'_>,
+    organization_id: &str,
+    fact: &aggregates::RunFact,
+) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO office_run_facts (organization_id,node_id,run_id,started_at,fact) VALUES ($1,$2,$3,$4::text::timestamptz,$5)
+         ON CONFLICT (organization_id,node_id,run_id) DO UPDATE SET started_at=EXCLUDED.started_at,fact=EXCLUDED.fact,updated_at=now()",
+        &[&organization_id, &fact.node_id, &fact.run_id, &fact.started_at, &Json(fact)],
+    )
+    .await
+    .map_err(storage("save run fact"))?;
+    Ok(())
+}
+
+async fn save_incident(
+    tx: &tokio_postgres::Transaction<'_>,
+    organization_id: &str,
+    incident: &aggregates::Incident,
+) -> Result<(), Error> {
+    tx.execute(
+        "INSERT INTO office_incidents (organization_id,incident_id,node_id,opened_at,resolved_at,incident) VALUES ($1,$2,$3,$4::text::timestamptz,$5::text::timestamptz,$6)
+         ON CONFLICT (organization_id,incident_id) DO UPDATE SET resolved_at=EXCLUDED.resolved_at,incident=EXCLUDED.incident,updated_at=now()",
+        &[&organization_id, &incident.incident_id, &incident.node_id, &incident.opened_at, &incident.resolved_at, &Json(incident)],
+    )
+    .await
+    .map_err(storage("save incident"))?;
+    Ok(())
+}
+
+/// Folds `event` into the aggregate facts (migration 017), in the
+/// transaction that appends it.
+async fn fold_aggregates(tx: &tokio_postgres::Transaction<'_>, event: &Event) -> Result<(), Error> {
+    let org = &event.organization_id;
+    if let Some(run_id) = aggregates::run_of(event) {
+        let previous = tx
+            .query_opt(
+                "SELECT fact FROM office_run_facts WHERE organization_id=$1 AND node_id=$2 AND run_id=$3 FOR UPDATE",
+                &[org, &event.node_id, &run_id],
+            )
+            .await
+            .map_err(storage("read run fact"))?
+            .map(|row| row.get::<_, Json<aggregates::RunFact>>(0).0);
+        if let Some(fact) = aggregates::fold_run(previous, event) {
+            save_run_fact(tx, org, &fact).await?;
+        }
+    }
+    if let Some(alert_id) = aggregates::removed_alert(event) {
+        let prefix = aggregates::alert_prefix(&event.node_id, &alert_id);
+        let open: Vec<aggregates::Incident> = tx
+            .query(
+                "SELECT incident FROM office_incidents WHERE organization_id=$1 AND left(incident_id, length($2)) = $2 AND resolved_at IS NULL FOR UPDATE",
+                &[org, &prefix],
+            )
+            .await
+            .map_err(storage("read open incidents"))?
+            .into_iter()
+            .map(|row| row.get::<_, Json<aggregates::Incident>>(0).0)
+            .collect();
+        for incident in aggregates::close_removed(open, event) {
+            save_incident(tx, org, &incident).await?;
+        }
+    } else if let Some(candidate) = aggregates::fold_incident(|_| None, event) {
+        let current = tx
+            .query_opt(
+                "SELECT incident FROM office_incidents WHERE organization_id=$1 AND incident_id=$2 FOR UPDATE",
+                &[org, &candidate.incident_id],
+            )
+            .await
+            .map_err(storage("read incident"))?
+            .map(|row| row.get::<_, Json<aggregates::Incident>>(0).0);
+        if let Some(incident) = aggregates::fold_incident(|_| current, event) {
+            save_incident(tx, org, &incident).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Folds the retained event log into the aggregate facts, when migration
+/// 017 creates them. Events pruned by retention before then are not in them.
+pub(crate) async fn backfill_aggregates(tx: &tokio_postgres::Transaction<'_>) -> Result<(), Error> {
+    let mut folded = aggregates::Folded::default();
+    let mut after = 0_i64;
+    loop {
+        let rows = tx
+            .query(
+                "SELECT ingest_id, payload FROM office_events
+                 WHERE ingest_id > $1 AND payload->>'eventType' IN ('run.accepted','run.started','run.updated','run.completed','run.failed','node.alert')
+                 ORDER BY ingest_id LIMIT 5000",
+                &[&after],
+            )
+            .await
+            .map_err(storage("read events to backfill aggregates"))?;
+        let Some(last) = rows.last() else { break };
+        after = last.get(0);
+        for row in rows {
+            folded.fold(&row.get::<_, Json<Event>>(1).0);
+        }
+    }
+    for ((org, _, _), fact) in &folded.runs {
+        save_run_fact(tx, org, fact).await?;
+    }
+    for ((org, _), incident) in &folded.incidents {
+        save_incident(tx, org, incident).await?;
+    }
+    Ok(())
 }
 
 /// Queues `event` for delivery (migration 007), once per event id.
@@ -665,6 +774,52 @@ impl OfficeRepository for PostgresStore {
             .await
             .map_err(storage("record checkpoint acknowledgement"))?;
         Ok(())
+    }
+
+    async fn aggregate_facts(
+        &self,
+        organization_id: &str,
+        query: &aggregates::Query,
+    ) -> Result<aggregates::Facts, Error> {
+        let client = self.pool.get().await?;
+        let (from, to) = (query.from, query.to);
+        let runs = client
+            .query(
+                "SELECT fact FROM office_run_facts WHERE organization_id=$1 AND started_at >= $2 AND started_at < $3",
+                &[&organization_id, &from, &to],
+            )
+            .await
+            .map_err(storage("read run facts"))?
+            .into_iter()
+            .map(|row| row.get::<_, Json<aggregates::RunFact>>(0).0)
+            .collect();
+        let incidents = client
+            .query(
+                "SELECT incident FROM office_incidents WHERE organization_id=$1 AND opened_at < $3 AND (resolved_at IS NULL OR resolved_at >= $2)",
+                &[&organization_id, &from, &to],
+            )
+            .await
+            .map_err(storage("read incidents"))?
+            .into_iter()
+            .map(|row| row.get::<_, Json<aggregates::Incident>>(0).0)
+            .collect();
+        let freshness = client
+            .query_one(
+                "SELECT (SELECT max(received_at) FROM office_events WHERE organization_id=$1),
+                        ARRAY(SELECT DISTINCT node_id FROM command_node_history_gaps WHERE organization_id=$1
+                              UNION SELECT node_id FROM command_node_event_cursors WHERE organization_id=$1 AND history_gap_through_sequence IS NOT NULL)",
+                &[&organization_id],
+            )
+            .await
+            .map_err(storage("read aggregate freshness"))?;
+        Ok(aggregates::Facts {
+            runs,
+            incidents,
+            last_event_received_at: freshness
+                .get::<_, Option<chrono::DateTime<chrono::Utc>>>(0)
+                .map(aggregates::format),
+            nodes_with_history_gaps: freshness.get(1),
+        })
     }
 
     async fn events(&self, organization_id: &str, replay: &Replay) -> Result<Vec<Logged>, Error> {

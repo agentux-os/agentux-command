@@ -49,13 +49,13 @@ That contract is defined in [AgentUX Protocol](https://github.com/agentux-os/age
 - Durable mission runs with agent, approval-gate and recorded-action steps; pause, resume, cancel and recovery after restart
 - Node enrollment, approval/revocation, health and harness telemetry, plus authenticated remote commands
 - Organization-scoped event history, replay, live streams, audit export and Office projections for runs, approvals, artifacts and node status
+- Organization cost and incident aggregates over a time window, by node, harness, mission or outcome, from reported values only ([docs/aggregates.md](docs/aggregates.md))
 - OIDC operator sessions and capability-checked Console and Office access
 - Durable one-time and recurring mission schedules with timezone-aware cron, missed-run and overlap policies, firing history, and run links
 
 ## Planned capabilities
 
 - **Capability-aware placement:** runs may name a node; otherwise Command currently picks the lexicographically first online, connected node in the organization. It does not yet match mission requirements to advertised node capabilities. See [#67](https://github.com/agentux-os/agentux-command/issues/67).
-- **Aggregated incident and cost analytics:** node events can carry run-level cost and incident data, but Command does not yet provide cross-run or organization-level analytics and reporting. See [#68](https://github.com/agentux-os/agentux-command/issues/68).
 - **Approval decisions through messaging channels** ([#59](https://github.com/agentux-os/agentux-command/issues/59)) and **organization-shared tool catalogs and policies** ([#57](https://github.com/agentux-os/agentux-command/issues/57)).
 
 ## Non-goals
@@ -356,6 +356,18 @@ organization's next event waits while an earlier one fails), retried with a
 backoff from 5 s to 10 min that survives restarts. Delivered events leave the
 outbox after a day; one the sink has not taken in 7 days is dropped from it,
 and stays in the event log for replay until event retention prunes it.
+
+### Aggregates
+
+```text
+GET /v1/organizations/<org>/aggregates?from=<time>&to=<time>&groupBy=<node|harness|mission|outcome>&bucket=day   organization.read
+```
+
+gives the organization's reported cost and its incidents (node alerts and
+failed runs) over a window, with data freshness. Costs are only what nodes
+reported; runs without a reported cost are counted, not summed as zero.
+[docs/aggregates.md](docs/aggregates.md) defines the `office-aggregates.v1`
+semantics.
 
 ## Audit
 
