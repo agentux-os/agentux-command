@@ -78,10 +78,13 @@ jobs:
             last=$(gh release list -R "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases --json tagName -q '.[0].tagName')
             previous=${last:+$IMAGE_REPO:${last#v}}
           fi
+          # The node's Core release, asked with this job's token (the
+          # anonymous API is rate-limited on shared runners).
+          core=${INPUT_CORE:-$(gh release view -R agentux-os/agentux-core --json tagName -q .tagName)}
           {
             echo "image=$image"
             echo "previous=$previous"
-            echo "core=$INPUT_CORE"
+            echo "core=${core#v}"
             echo "release=$release"
           } >> "$GITHUB_OUTPUT"
           echo "qualifying $image (from ${previous:-nothing})"
