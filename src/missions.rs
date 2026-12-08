@@ -70,6 +70,9 @@ pub struct Step {
     pub command_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub node_id: String,
+    /// Why `node_id` was chosen, as placement explained it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub placement: String,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub node_run_id: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -338,6 +341,46 @@ pub enum NodeError {
     Refused(String),
 }
 
+/// What a mission asks of the node that runs it: the organization
+/// definition's `missions[].node_requirements`. Only facts a node reports
+/// over AUXP can be required.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Requirements {
+    /// Agent CLIs (harness ids from `harness.status`) the node must have
+    /// installed and not signed out of.
+    pub harnesses: Vec<String>,
+}
+
+impl Requirements {
+    /// The requirements of `mission_id` in a definition document.
+    pub fn of(document: &Value, mission_id: &str) -> Self {
+        let mission = document["missions"]
+            .as_array()
+            .and_then(|missions| missions.iter().find(|m| m["id"] == mission_id));
+        let harnesses = mission
+            .and_then(|m| m["node_requirements"]["harnesses"].as_array())
+            .map(|list| {
+                let mut ids: Vec<String> = list
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect();
+                ids.sort();
+                ids.dedup();
+                ids
+            })
+            .unwrap_or_default();
+        Self { harnesses }
+    }
+}
+
+/// The node placement chose and why.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub node_id: String,
+    pub reason: String,
+}
+
 /// The nodes the engine talks to: the server's command channel.
 #[async_trait]
 pub trait Nodes: Send + Sync {
@@ -345,8 +388,22 @@ pub trait Nodes: Send + Sync {
     /// is independent of connection state so an explicitly selected offline
     /// node can remain pinned while the run waits for it to reconnect.
     fn belongs_to(&self, organization_id: &str, node_id: &str) -> bool;
-    /// A node of the organization that can take a run now.
-    fn pick(&self, organization_id: &str) -> Option<String>;
+    /// The node of the organization that should take a run needing
+    /// `requirements` now, or a stable explanation of why none can.
+    fn place(
+        &self,
+        organization_id: &str,
+        requirements: &Requirements,
+    ) -> Result<Placement, String>;
+    /// Whether an operator-selected node meets `requirements` as it last
+    /// reported; why not otherwise. Connection state is not checked here:
+    /// a pinned node that is offline is waited for.
+    fn suits(
+        &self,
+        organization_id: &str,
+        node_id: &str,
+        requirements: &Requirements,
+    ) -> Result<(), String>;
     /// Sends a command (its `params` carry `commandId`); the node's result.
     async fn command(
         &self,
@@ -607,7 +664,7 @@ impl Engine {
                     let kind = spec["kind"].as_str().unwrap_or_default().to_string();
                     let before = run.revision;
                     run = match kind.as_str() {
-                        "agent" => self.agent_step(run, state, nodes).await?,
+                        "agent" => self.agent_step(run, state, &document, nodes).await?,
                         "gate" => self.gate_step(run, state, &document, &spec).await?,
                         _ => {
                             let now = Utc::now();
@@ -640,6 +697,7 @@ impl Engine {
         &self,
         mut run: Run,
         mut state: Step,
+        document: &Value,
         nodes: &dyn Nodes,
     ) -> Result<Run, Error> {
         let now = Utc::now();
@@ -699,28 +757,40 @@ impl Engine {
         }
         // Not dispatched yet, or dispatched without an answer saved: send
         // (again) the same command.
-        let node = if !run.input.node_id.is_empty() {
-            Some(run.input.node_id.clone())
-        } else if !state.node_id.is_empty() {
-            Some(state.node_id.clone())
+        let first_dispatch = state.status.is_empty();
+        let (node, placement) = if !state.node_id.is_empty() && !first_dispatch {
+            // The same command goes again to the node it was sent to.
+            (state.node_id.clone(), state.placement.clone())
         } else {
-            nodes.pick(&run.organization_id)
-        };
-        let Some(node) = node else {
-            return self
-                .wait_for_node(run, "no node of the organization is connected")
-                .await;
+            let requirements = Requirements::of(document, &run.mission_id);
+            if !run.input.node_id.is_empty() {
+                let node = run.input.node_id.clone();
+                if !nodes.belongs_to(&run.organization_id, &node) {
+                    return self.fail_node_scope(run, state).await;
+                }
+                if let Err(why) = nodes.suits(&run.organization_id, &node, &requirements) {
+                    return self
+                        .wait_for_node(run, &format!("the selected node {why}"))
+                        .await;
+                }
+                (node, "selected by the operator".to_string())
+            } else {
+                match nodes.place(&run.organization_id, &requirements) {
+                    Ok(placement) => (placement.node_id, placement.reason),
+                    Err(why) => return self.wait_for_node(run, &why).await,
+                }
+            }
         };
         if !nodes.belongs_to(&run.organization_id, &node) {
             return self.fail_node_scope(run, state).await;
         }
-        let first_dispatch = state.status.is_empty();
         if first_dispatch {
             state = Step {
                 kind: "agent".into(),
                 status: "dispatching".into(),
                 attempt: state.attempt.max(0) + 1,
                 node_id: node.clone(),
+                placement,
                 started_at: Some(now),
                 ..Step::default()
             };
