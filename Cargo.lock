@@ -48,7 +48,7 @@ dependencies = [
 [[package]]
 name = "agentux-api"
 version = "0.5.6"
-source = "git+https://github.com/agentux-os/agentux-core?rev=76a84767a8287a5470e48c8ab4ce8388b16812ba#76a84767a8287a5470e48c8ab4ce8388b16812ba"
+source = "git+https://github.com/agentux-os/agentux-core?rev=0dddb6ef08fc5981462ed041ceaadb76deeaf5f8#0dddb6ef08fc5981462ed041ceaadb76deeaf5f8"
 dependencies = [
  "base64 0.23.1",
  "jiff 1.1.0",
@@ -60,7 +60,7 @@ dependencies = [
 [[package]]
 name = "agentux-bus"
 version = "0.5.6"
-source = "git+https://github.com/agentux-os/agentux-core?rev=76a84767a8287a5470e48c8ab4ce8388b16812ba#76a84767a8287a5470e48c8ab4ce8388b16812ba"
+source = "git+https://github.com/agentux-os/agentux-core?rev=0dddb6ef08fc5981462ed041ceaadb76deeaf5f8#0dddb6ef08fc5981462ed041ceaadb76deeaf5f8"
 dependencies = [
  "agentux-config",
  "rmcp",
@@ -74,13 +74,14 @@ dependencies = [
 name = "agentux-command"
 version = "0.2.1"
 dependencies = [
+ "agentux-config",
  "agentux-fake-agent",
  "agentux-gateway",
  "agentux-harness",
  "agentux-store",
  "agentuxd",
  "async-trait",
- "auxp 0.1.0 (git+https://github.com/agentux-os/agentux-protocol?rev=efbd2391238543e5a8b998f0a2bc699da687e730)",
+ "auxp",
  "axum",
  "base64 0.22.1",
  "chrono",
@@ -113,7 +114,7 @@ dependencies = [
 [[package]]
 name = "agentux-config"
 version = "0.5.6"
-source = "git+https://github.com/agentux-os/agentux-core?rev=76a84767a8287a5470e48c8ab4ce8388b16812ba#76a84767a8287a5470e48c8ab4ce8388b16812ba"
+source = "git+https://github.com/agentux-os/agentux-core?rev=0dddb6ef08fc5981462ed041ceaadb76deeaf5f8#0dddb6ef08fc5981462ed041ceaadb76deeaf5f8"
 dependencies = [
  "serde",
  "serde-saphyr",
@@ -123,7 +124,7 @@ dependencies = [
 [[package]]
 name = "agentux-fake-agent"
 version = "0.5.6"
-source = "git+https://github.com/agentux-os/agentux-core?rev=76a84767a8287a5470e48c8ab4ce8388b16812ba#76a84767a8287a5470e48c8ab4ce8388b16812ba"
+source = "git+https://github.com/agentux-os/agentux-core?rev=0dddb6ef08fc5981462ed041ceaadb76deeaf5f8#0dddb6ef08fc5981462ed041ceaadb76deeaf5f8"
 dependencies = [
  "agent-client-protocol",
  "tokio",
@@ -133,11 +134,11 @@ dependencies = [
 [[package]]
 name = "agentux-gateway"
 version = "0.5.6"
-source = "git+https://github.com/agentux-os/agentux-core?rev=76a84767a8287a5470e48c8ab4ce8388b16812ba#76a84767a8287a5470e48c8ab4ce8388b16812ba"
+source = "git+https://github.com/agentux-os/agentux-core?rev=0dddb6ef08fc5981462ed041ceaadb76deeaf5f8#0dddb6ef08fc5981462ed041ceaadb76deeaf5f8"
 dependencies = [
  "agentux-api",
  "agentux-config",
- "auxp 0.1.0 (git+https://github.com/agentux-os/agentux-protocol?rev=525d85ef0b4d7441407b3e4ae83da5d948e62661)",
+ "auxp",
  "futures-util",
  "jiff 1.1.0",
  "reqwest",
@@ -151,7 +152,7 @@ dependencies = [
 [[package]]
 name = "agentux-harness"
 version = "0.5.6"
-source = "git+https://github.com/agentux-os/agentux-core?rev=76a84767a8287a5470e48c8ab4ce8388b16812ba#76a84767a8287a5470e48c8ab4ce8388b16812ba"
+source = "git+https://github.com/agentux-os/agentux-core?rev=0dddb6ef08fc5981462ed041ceaadb76deeaf5f8#0dddb6ef08fc5981462ed041ceaadb76deeaf5f8"
 dependencies = [
  "agent-client-protocol",
  "rustix",
@@ -162,7 +163,7 @@ dependencies = [
 [[package]]
 name = "agentux-store"
 version = "0.5.6"
-source = "git+https://github.com/agentux-os/agentux-core?rev=76a84767a8287a5470e48c8ab4ce8388b16812ba#76a84767a8287a5470e48c8ab4ce8388b16812ba"
+source = "git+https://github.com/agentux-os/agentux-core?rev=0dddb6ef08fc5981462ed041ceaadb76deeaf5f8#0dddb6ef08fc5981462ed041ceaadb76deeaf5f8"
 dependencies = [
  "agentux-api",
  "libc",
@@ -178,12 +179,12 @@ dependencies = [
 [[package]]
 name = "agentux-worktree"
 version = "0.5.6"
-source = "git+https://github.com/agentux-os/agentux-core?rev=76a84767a8287a5470e48c8ab4ce8388b16812ba#76a84767a8287a5470e48c8ab4ce8388b16812ba"
+source = "git+https://github.com/agentux-os/agentux-core?rev=0dddb6ef08fc5981462ed041ceaadb76deeaf5f8#0dddb6ef08fc5981462ed041ceaadb76deeaf5f8"
 
 [[package]]
 name = "agentuxd"
 version = "0.5.6"
-source = "git+https://github.com/agentux-os/agentux-core?rev=76a84767a8287a5470e48c8ab4ce8388b16812ba#76a84767a8287a5470e48c8ab4ce8388b16812ba"
+source = "git+https://github.com/agentux-os/agentux-core?rev=0dddb6ef08fc5981462ed041ceaadb76deeaf5f8#0dddb6ef08fc5981462ed041ceaadb76deeaf5f8"
 dependencies = [
  "agentux-api",
  "agentux-bus",
@@ -332,16 +333,6 @@ name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
-
-[[package]]
-name = "auxp"
-version = "0.1.0"
-source = "git+https://github.com/agentux-os/agentux-protocol?rev=525d85ef0b4d7441407b3e4ae83da5d948e62661#525d85ef0b4d7441407b3e4ae83da5d948e62661"
-dependencies = [
- "jiff 0.2.38",
- "serde",
- "serde_json",
-]
 
 [[package]]
 name = "auxp"
@@ -1372,15 +1363,6 @@ checksum = "8a9ee70c43aaf417c914396645a0fa852624801b24ebb7ae78fe8272889ac888"
 
 [[package]]
 name = "hashbrown"
-version = "0.16.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100"
-dependencies = [
- "foldhash",
-]
-
-[[package]]
-name = "hashbrown"
 version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
@@ -1963,9 +1945,9 @@ dependencies = [
 
 [[package]]
 name = "libsqlite3-sys"
-version = "0.39.1"
+version = "0.40.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14a5f01b87b92705d07b433c06f96cbc764637d81a0bffb5734ce17cf0f9a2b3"
+checksum = "b06e69070b7e12262b0cd90832f0a7396f142a2b330181255562decf9f0c6215"
 dependencies = [
  "cc",
  "pkg-config",
@@ -2852,19 +2834,18 @@ dependencies = [
 
 [[package]]
 name = "rsqlite-vfs"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c51c9ae4df8a7fba42103df5c621fa3c37eccf3a3c650879e90fc48b11cc192c"
+checksum = "353b74f9810d5b085b6c42c9d86a5f0fdb795553235cdd48753b32e3809d18a7"
 dependencies = [
- "hashbrown 0.16.1",
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "rusqlite"
-version = "0.41.1"
+version = "0.43.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da9bba6f3506135e120a6586df05be18b48d18896600646a4bec8f993d91a594"
+checksum = "f172c4812a19b26d1c23cdb0070e69db335503dfa378b910eb857386e5b8beba"
 dependencies = [
  "bitflags 2.13.2",
  "fallible-iterator 0.3.0",
@@ -3302,14 +3283,12 @@ dependencies = [
 
 [[package]]
 name = "sqlite-wasm-rs"
-version = "0.5.5"
+version = "0.6.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dc3efc0da82635d7e1ced0053bbbfa8c7ab9645d0bf36ceb4f7127bb85315d75"
+checksum = "a6cd504cecbfe7eef649988840f9a6cb768d11085efec138f8e99f160632d867"
 dependencies = [
  "cc",
- "js-sys",
  "rsqlite-vfs",
- "wasm-bindgen",
 ]
 
 [[package]]
