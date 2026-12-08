@@ -383,6 +383,143 @@ async fn a_start_that_loses_its_first_save_to_a_tick_answers_with_the_created_ru
     );
 }
 
+/// The Office, refusing the first `refuse` approval requests as a database
+/// that went away would.
+struct FlakyOffice {
+    inner: Arc<office::Store>,
+    refuse: Mutex<usize>,
+    requests: Mutex<usize>,
+}
+
+#[async_trait]
+impl OfficeRepository for FlakyOffice {
+    async fn ping(&self) -> Result<(), office::Error> {
+        self.inner.ping().await
+    }
+    async fn get_projection(&self, org: &str) -> Result<Option<office::Projection>, office::Error> {
+        self.inner.get_projection(org).await
+    }
+    async fn apply_event(&self, event: office::Event) -> Result<(), office::Error> {
+        if event.event_type == "approval.requested" {
+            *self.requests.lock().unwrap() += 1;
+            let mut refuse = self.refuse.lock().unwrap();
+            if *refuse > 0 {
+                *refuse -= 1;
+                return Err(office::Error::Storage(
+                    "begin event transaction: db error".into(),
+                ));
+            }
+        }
+        self.inner.apply_event(event).await
+    }
+    async fn events(
+        &self,
+        org: &str,
+        replay: &office::Replay,
+    ) -> Result<Vec<office::Logged>, office::Error> {
+        self.inner.events(org, replay).await
+    }
+    async fn aggregate_facts(
+        &self,
+        org: &str,
+        query: &office::aggregates::Query,
+    ) -> Result<office::aggregates::Facts, office::Error> {
+        self.inner.aggregate_facts(org, query).await
+    }
+    async fn resolve_approval(
+        &self,
+        approval_id: &str,
+        request: office::ResolutionRequest,
+    ) -> Result<office::ResolutionResponse, office::Error> {
+        self.inner.resolve_approval(approval_id, request).await
+    }
+}
+
+#[tokio::test]
+async fn a_gate_whose_approval_the_office_missed_is_requested_again() {
+    let defs = Arc::new(definitions::Memory::default());
+    defs.draft("acme", definition("acme"), &ana(), Utc::now())
+        .await
+        .unwrap();
+    defs.publish("acme", 1, &ana(), Utc::now()).await.unwrap();
+    let store = Arc::new(office::Store::new());
+    let office = Arc::new(FlakyOffice {
+        inner: store.clone(),
+        refuse: Mutex::new(2),
+        requests: Mutex::new(0),
+    });
+    let runs: Arc<dyn missions::Store> = Arc::new(missions::Memory::default());
+    let engine = Engine::new(runs.clone(), defs, office.clone());
+    let node = Scripted::online();
+    let pending = |approval: String| {
+        let store = store.clone();
+        async move {
+            store
+                .get_projection("acme")
+                .await
+                .unwrap()
+                .unwrap()
+                .approvals
+                .iter()
+                .any(|a| a["id"] == approval.as_str() && a["status"] == "pending")
+        }
+    };
+
+    let run = engine.start("acme", input(), &ana(), &node).await.unwrap();
+    let node_run = run.steps["implement"].node_run_id.clone();
+    // The node finishes while the Office cannot take the gate's approval.
+    let run = engine
+        .node_event("acme", &node_run, "", "run.completed", "", &node)
+        .await
+        .unwrap()
+        .unwrap();
+    let gate = run.steps["review"].clone();
+    assert_eq!(
+        (run.status.as_str(), gate.status.as_str()),
+        ("waiting", "waiting")
+    );
+    assert!(!gate.recorded);
+    assert!(
+        !pending(gate.approval_id.clone()).await,
+        "nobody can see it yet"
+    );
+
+    // Each tick asks again until the Office has it, then stops asking.
+    engine.tick(&node).await;
+    assert!(
+        !pending(gate.approval_id.clone()).await,
+        "refused once more"
+    );
+    engine.tick(&node).await;
+    assert!(pending(gate.approval_id.clone()).await);
+    let run = runs.get("acme", &run.run_id).await.unwrap();
+    assert!(run.steps["review"].recorded);
+    assert_eq!(
+        run.steps["review"].approval_id, gate.approval_id,
+        "the same approval"
+    );
+    engine.tick(&node).await;
+    assert_eq!(
+        *office.requests.lock().unwrap(),
+        3,
+        "no request once recorded"
+    );
+
+    // And the decision on it finishes the run.
+    let run = engine
+        .decided(
+            "acme",
+            &gate.approval_id,
+            "approved",
+            Some(json!({"kind": "user", "id": "oidc:ana"})),
+            &node,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.status, "completed");
+}
+
 #[tokio::test]
 async fn a_run_waits_for_a_node_and_retries_a_refused_step() {
     let w = world().await;
