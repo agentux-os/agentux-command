@@ -325,8 +325,9 @@ the measured envelope will be published through
 alerting; the scheduled off-host backup and recurring restore verification
 workflow was delivered in [#51](https://github.com/agentux-os/agentux-command/issues/51),
 [#54](https://github.com/agentux-os/agentux-command/issues/54) for staging
-release qualification, and [#55](https://github.com/agentux-os/agentux-command/issues/55)
-for the topology decision.
+release qualification, and [ADR 0027](https://github.com/agentux-os/agentux/blob/main/docs/adr/0027-command-single-host-production.md)
+([#55](https://github.com/agentux-os/agentux-command/issues/55)) for the
+single-host topology decision: run exactly one Command instance per database.
 
 ### Office event growth report
 

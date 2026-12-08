@@ -21,11 +21,16 @@ does not currently require either to serve requests or persist product state.
 This topology has a single host and database failure domain. It has no
 automatic failover and is not a highly available configuration.
 
-Only this topology is in the initial profile. Multiple Command replicas,
-PostgreSQL failover, multi-host scheduling, and multi-region operation are
-outside the supported envelope until separately designed and qualified.
-Issue [#55](https://github.com/agentux-os/agentux-command/issues/55) decides
-whether and how that boundary changes after capacity results from #52.
+This is the supported production topology, decided in [ADR 0027](https://github.com/agentux-os/agentux/blob/main/docs/adr/0027-command-single-host-production.md)
+([#55](https://github.com/agentux-os/agentux-command/issues/55)). Run exactly
+one Command instance per database: the node command hub lives in one
+process, so a second instance cannot reach nodes connected to the first.
+Multiple Command replicas, PostgreSQL failover, multi-host scheduling, and
+multi-region operation are outside the supported envelope. The ADR gives the
+failure model (process crash, host loss, database failover, long node
+outages) and when to revisit: two consecutive months under the 99.5% target
+for reasons a second instance would avoid, a required objective stricter
+than 99.5% / 1 h RTO / 1 h RPO, or measured capacity (#52) beyond one host.
 
 ## Assumptions and operator prerequisites
 
@@ -87,7 +92,7 @@ verification work has produced evidence for the target workload, each remains
 
 | Measure | Initial target | Status | Owner and verification method |
 |---|---|---|---|
-| Deployment topology | One host, one Command process, one PostgreSQL instance. No automatic failover. | Defined by the bundle; end-to-end production behavior **UNQUALIFIED**. | Command team verifies the Quadlet dependency and storage configuration; staging deployment and failure scenarios in [#54](https://github.com/agentux-os/agentux-command/issues/54). Topology decision follow-up: [#55](https://github.com/agentux-os/agentux-command/issues/55). |
+| Deployment topology | One host, one Command process, one PostgreSQL instance. No automatic failover. | Defined by the bundle; end-to-end production behavior **UNQUALIFIED**. | Command team verifies the Quadlet dependency and storage configuration; staging deployment and failure scenarios in [#54](https://github.com/agentux-os/agentux-command/issues/54). Topology decided in [ADR 0027](https://github.com/agentux-os/agentux/blob/main/docs/adr/0027-command-single-host-production.md). |
 | Availability | At least **99.5% successful readiness** in each calendar month, measured by an external probe once per minute with a 5-second timeout. Success means `/readyz` returns HTTP 200 within that timeout. Planned downtime counts as unavailable. | **UNQUALIFIED**; no production observation history or alerting surface is established. | Shared: Command team defines probe semantics; operator runs an external monitor and retains monthly results. Metrics/alerting follow-up: [#50](https://github.com/agentux-os/agentux-command/issues/50). Validate service and dependency failure behavior in [#54](https://github.com/agentux-os/agentux-command/issues/54). |
 | Recovery point (RPO) | At most **24 hours** of committed database state lost, conditional on successful backups at intervals no longer than 24 hours and a recoverable off-host copy. | **UNQUALIFIED** until the operator configures the workflow and measures copy age in its environment. | Operator configures and monitors the off-host workflow; Command team supplies the backup/restore interface. Verify copy age and restore integrity through [#51](https://github.com/agentux-os/agentux-command/issues/51). |
 | Recovery time (RTO) | Restore service to `/readyz` 200 and pass `agentux-command check` within **8 hours** of declaring a host/database recovery incident. | **UNQUALIFIED**; no production-sized or replacement-host duration has been measured. | Operator owns infrastructure and incident timing; shared restore procedure. Repeated recovery and fault scenarios in [#51](https://github.com/agentux-os/agentux-command/issues/51) and [#54](https://github.com/agentux-os/agentux-command/issues/54). |
@@ -125,8 +130,8 @@ repeatable run on the target hardware is retained and linked here.** A release
 can claim only the ranges covered by retained benchmark evidence. Issue
 [#54](https://github.com/agentux-os/agentux-command/issues/54) qualifies the
 release with a deployed image, a real node gateway, and controlled failures.
-Issue [#55](https://github.com/agentux-os/agentux-command/issues/55) uses those
-results to decide the future topology.
+[ADR 0027](https://github.com/agentux-os/agentux/blob/main/docs/adr/0027-command-single-host-production.md) uses those results as one of its triggers to revisit the single-host
+topology.
 
 ## Release qualification checklist
 
