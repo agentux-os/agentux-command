@@ -768,13 +768,30 @@ async fn an_organization_runs_a_mission_on_a_real_node_through_a_human_gate() {
     let (status, activity_page) = call(&app, "GET", &activity_path, &acme_reader, None).await;
     assert_eq!(status, StatusCode::OK, "{activity_page}");
     let activities = activity_page["activities"].as_array().unwrap();
+    // Core reports its agent tasks too (task_*); the ACP tool calls are
+    // the tool_* activities.
+    let tools: Vec<&Value> = activities
+        .iter()
+        .filter(|item| {
+            item["activity"]["type"]
+                .as_str()
+                .is_some_and(|t| t.starts_with("tool_"))
+        })
+        .collect();
     assert!(
-        activities.iter().all(|item| {
-            item["activity"]["schemaVersion"] == "v1"
-                && item["activity"]["toolName"] == "execute"
-                && item["activity"]["toolCallId"] == "tool-activity-e2e"
-        }),
+        !tools.is_empty()
+            && tools.iter().all(|item| {
+                item["activity"]["schemaVersion"] == "v1"
+                    && item["activity"]["toolName"] == "execute"
+                    && item["activity"]["toolCallId"] == "tool-activity-e2e"
+            }),
         "typed ACP fields must be projected: {activity_page:#}"
+    );
+    assert!(
+        activities.iter().any(|item| {
+            item["activity"]["type"] == "task_created" && item["activity"]["taskName"] == "plan"
+        }),
+        "Core's agent tasks must be projected: {activity_page:#}"
     );
     assert!(
         activities.iter().any(|item| {
