@@ -425,13 +425,22 @@ for. It is a JWT signed with Ed25519 (`alg` `EdDSA`), with these claims:
 | `ref` | the payment's reference, kept as the report's `unlockRef` (at most 256 bytes) |
 | `exp` | expiry, at most a day after `iat` (or after now, without `iat`) |
 
-Command checks the signature against `AGENTUX_COMMAND_SONAR_UNLOCK_KEYS`: the
-billing system's public keys, as the base64url `x` of each key's JWK,
-comma-separated while a key is rotated. Without keys, unlocking answers
-`503`. A token for another organization, run or content is refused (`403`).
+**The keys.** Command checks the signature against AgentUX billing's public
+keys, which are built in (`sonar_reports::AGENTUX_BILLING_KEYS`). A paid
+report therefore unlocks wherever Command runs, with nothing to configure,
+and a new key arrives with a release. A token for another organization, run
+or content is refused (`403`).
 
-**The keys.** Generate the billing key pair once, keep the private key in
-the billing system's secret store, and give Command the public one:
+`AGENTUX_COMMAND_SONAR_UNLOCK_KEYS` changes that:
+- unset: AgentUX billing's keys;
+- `off`: nothing can be unlocked (`503`);
+- a list of keys (the base64url `x` of each key's JWK, comma-separated):
+  those keys **instead**, for an installation with its own billing. List
+  AgentUX billing's keys too to keep accepting its tokens.
+
+AgentUX billing's private key is kept as the repository secret
+`SONAR_UNLOCK_SIGNING_KEY`. CI checks that it still signs what the built-in
+keys verify. Your own billing keys are made like this:
 
 ```sh
 openssl genpkey -algorithm ed25519 -out sonar-unlock-key.pem

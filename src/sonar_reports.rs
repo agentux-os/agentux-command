@@ -176,6 +176,12 @@ impl SonarReportRecord {
     }
 }
 
+/// AgentUX billing's public keys, which every Command trusts unless it is
+/// configured otherwise: a paid report unlocks wherever Command runs, with
+/// nothing to set up. A new key ships in a release; the old one stays
+/// listed until every token signed with it has expired.
+pub const AGENTUX_BILLING_KEYS: &[&str] = &["E23fwNgtLjHVBYScM6zIK5uKWG282ubPqEA0s8waZzM"];
+
 /// The audience an unlock token is issued for.
 pub const UNLOCK_AUDIENCE: &str = "agentux-command:sonar-unlock";
 
@@ -234,6 +240,23 @@ impl UnlockKeys {
             return Err("no sonar unlock key given".into());
         }
         Ok(Self(keys))
+    }
+
+    /// [`AGENTUX_BILLING_KEYS`].
+    pub fn agentux_billing() -> Self {
+        Self::parse(&AGENTUX_BILLING_KEYS.join(","))
+            .expect("AGENTUX_BILLING_KEYS are Ed25519 public keys")
+    }
+
+    /// What `AGENTUX_COMMAND_SONAR_UNLOCK_KEYS` says: unset, AgentUX
+    /// billing's keys; `off`, none; otherwise the keys it lists, in their
+    /// place.
+    pub fn from_setting(setting: &str) -> Result<Option<Self>, String> {
+        match setting.trim() {
+            "" => Ok(Some(Self::agentux_billing())),
+            "off" => Ok(None),
+            keys => Self::parse(keys).map(Some),
+        }
     }
 
     /// The payment reference of a token that unlocks `org`'s report for
@@ -779,6 +802,39 @@ mod tests {
         let (head, sig) = good.rsplit_once('.').unwrap();
         let forged = format!("{}.{}", head.replace('a', "b"), sig);
         assert!(matches!(verify(&forged), Err(TokenError::Invalid(_))));
+    }
+
+    #[test]
+    fn the_setting_keeps_replaces_or_turns_off_agentux_billing_keys() {
+        let digest = "c".repeat(64);
+        let pem =
+            format!("-----BEGIN PRIVATE KEY-----\n{BILLING_KEY}\n-----END PRIVATE KEY-----\n");
+        let token = sign_unlock_token(&pem, "acme", "run-1", &digest, "pay", 10).unwrap();
+        // Unset: AgentUX billing's keys, which a test key does not match.
+        let built_in = UnlockKeys::from_setting(" ").unwrap().unwrap();
+        assert_eq!(built_in.0.len(), AGENTUX_BILLING_KEYS.len());
+        assert!(built_in.verify(&token, "acme", "run-1", &digest).is_err());
+        // Other keys replace them.
+        let replaced = UnlockKeys::from_setting(BILLING_X).unwrap().unwrap();
+        assert!(replaced.verify(&token, "acme", "run-1", &digest).is_ok());
+        assert!(UnlockKeys::from_setting("off").unwrap().is_none());
+        assert!(UnlockKeys::from_setting("AAAA").is_err());
+    }
+
+    /// The private key kept for AgentUX billing signs what
+    /// [`AGENTUX_BILLING_KEYS`] verifies. Run by whoever holds it:
+    /// `AGENTUX_BILLING_KEY_FILE=… cargo test -- --ignored billing_key`.
+    #[test]
+    #[ignore = "needs AgentUX billing's private key"]
+    fn the_billing_key_matches_the_built_in_public_key() {
+        let file = std::env::var("AGENTUX_BILLING_KEY_FILE").expect("AGENTUX_BILLING_KEY_FILE");
+        let pem = std::fs::read_to_string(file).unwrap();
+        let digest = "c".repeat(64);
+        let token = sign_unlock_token(&pem, "acme", "run-1", &digest, "check", 1).unwrap();
+        assert_eq!(
+            UnlockKeys::agentux_billing().verify(&token, "acme", "run-1", &digest),
+            Ok("check".into())
+        );
     }
 
     #[test]

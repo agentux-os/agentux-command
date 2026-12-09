@@ -46,6 +46,21 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+      # The billing key kept in the repository's secrets signs what the
+      # built-in AGENTUX_BILLING_KEYS verify. Skipped where the secret is not
+      # available (pull requests from forks).
+      - name: The billing key matches the built-in public key
+        env:
+          SONAR_UNLOCK_SIGNING_KEY: ${{ secrets.SONAR_UNLOCK_SIGNING_KEY }}
+        run: |
+          if [ -z "$SONAR_UNLOCK_SIGNING_KEY" ]; then
+            echo "SONAR_UNLOCK_SIGNING_KEY is not available here; skipped"
+            exit 0
+          fi
+          key="$RUNNER_TEMP/billing.pem"
+          (umask 077 && printf '%s\n' "$SONAR_UNLOCK_SIGNING_KEY" > "$key")
+          AGENTUX_BILLING_KEY_FILE="$key" cargo test --locked --lib -- --ignored billing_key
+          rm -f "$key"
       - run: node scripts/validate-bundle.mjs
       - name: Validate backup workflow shell scripts
         run: |
