@@ -2429,3 +2429,72 @@ async fn cancelled_runs_with_a_delegation_to_check_are_found_again_after_a_resta
         .collect();
     assert_eq!(found, ["pending-cancel"]);
 }
+
+#[tokio::test]
+async fn sonar_reports_and_their_unlocks_survive_in_the_database() {
+    use agentux_command::sonar_reports::{self, PublishReportInput, SonarReportRecord, Store as _};
+    let Some((_, pool, ..)) = store().await else {
+        return;
+    };
+    let reports = sonar_reports::Postgres::new(pool.clone());
+    let input = |target: &str| PublishReportInput {
+        scanned_files: 3,
+        generated_at: Some("2026-12-09T02:00:00Z".into()),
+        findings: vec![json!({
+            "findingId": "f-1",
+            "severity": "high",
+            "title": "RSA-2048",
+            "target": target,
+            "pqc": { "hndlRisk": "p0" }
+        })],
+        cbom: Some(json!({ "bomFormat": "CycloneDX" })),
+    };
+    let publish = |target: &str| SonarReportRecord::from_input("acme", "run-1", input(target));
+
+    assert!(reports.get("acme", "run-1").await.unwrap().is_none());
+    assert!(
+        reports
+            .unlock("acme", "run-1", "x".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let kept = reports.put(publish("a.rs:1")).await.unwrap();
+    assert!(!kept.unlocked);
+    assert_eq!(
+        (kept.posture_score, kept.pqc_readiness_score, kept.hndl_p0),
+        (90, 85, 1)
+    );
+
+    let unlocked = reports
+        .unlock("acme", "run-1", "ref-1".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(unlocked.unlocked);
+    assert!(unlocked.unlocked_at.is_some());
+    // The first unlock stays.
+    let again = reports
+        .unlock("acme", "run-1", "ref-2".into())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(again.unlock_ref.as_deref(), Some("ref-1"));
+    assert_eq!(again.unlocked_at, unlocked.unlocked_at);
+
+    // Read back as published, from another store on the same database.
+    let read = sonar_reports::Postgres::new(pool.clone())
+        .get("acme", "run-1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.full_view(), again.full_view());
+    assert!(reports.get("beta", "run-1").await.unwrap().is_none());
+
+    // The same content keeps the unlock, other content clears it.
+    assert!(reports.put(publish("a.rs:1")).await.unwrap().unlocked);
+    let relocked = reports.put(publish("b.rs:2")).await.unwrap();
+    assert!(!relocked.unlocked);
+    assert!(relocked.unlock_ref.is_none() && relocked.unlocked_at.is_none());
+}
