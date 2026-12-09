@@ -385,6 +385,10 @@ reports (the README's Sonar reports section):
   the billing system's public keys (see `command.env.example`). Without them,
   reports can be published and previewed, but none can be unlocked.
 
+**Upgrading to 0.4.1.** Nothing to do. AgentUX billing's public key is now
+built in, so paid reports unlock without `AGENTUX_COMMAND_SONAR_UNLOCK_KEYS`.
+A value set for 0.4.0 still applies, and replaces the built-in key.
+
 **Rollback:** a migrated database may not suit the previous version. Stop
 Command, restore the backup from step 1, put the previous digest back and
 start it. Events taken in between are lost from the log, though nodes resend
