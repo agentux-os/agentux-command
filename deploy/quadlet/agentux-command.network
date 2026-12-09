@@ -2,3 +2,7 @@
 # The bundle's containers find each other by container name on this network
 # (Command reaches agentux-command-postgres:5432).
 NetworkName=agentux-command
+# A fixed range and a fixed address for Command, so that the host's egress
+# rules (scripts/egress.sh) can tell Command's traffic apart.
+Subnet=10.89.42.0/24
+Gateway=10.89.42.1

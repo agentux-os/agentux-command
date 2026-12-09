@@ -154,6 +154,73 @@ mission, and node metrics are local to Command and PostgreSQL. NATS and the
 object store are not required for this scrape. Database query failures set
 `command_database_ready` to 0 while process and in-memory metrics continue.
 
+### Egress
+
+Command can be limited to the destinations it needs, so that anything else it
+tries to reach is dropped at the host ([ADR 0029](https://github.com/agentux-os/agentux/blob/main/docs/adr/0029-a2a-outbound-delegation.md)).
+This matters most when `delegate` steps call external A2A agents. Command
+already refuses forbidden addresses itself; the host rules are the second
+line, which a resolver, proxy or routing change cannot get around.
+
+The Command container has a fixed address, `10.89.42.10` on the bundle's
+network `10.89.42.0/24`. `scripts/egress.sh` writes an nftables table,
+`inet agentux_command_egress`, that lets traffic from that address go to:
+- the replies of connections made to Command;
+- the bundle's own network (PostgreSQL, NATS, the object store);
+- the addresses of the hosts in `AGENTUX_COMMAND_OIDC_ISSUER` and
+  `AGENTUX_COMMAND_EVENTS_URL`;
+- the addresses of the external A2A peers in each organization's newest
+  published definition;
+- every host name, IPv4 address or range listed in
+  `/var/lib/agentux/command/egress.conf`, one per line, with `#` comments.
+
+Everything else from Command is dropped and logged (`agentux-command egress
+drop:` in the kernel log, at most 6 lines a minute). Connections Command makes
+to the host itself are not covered.
+
+The script resolves names at each run. A timer runs it every 5 minutes, so a
+newly published peer is reachable within 5 minutes of publication. If a name
+does not resolve, or PostgreSQL does not answer, nothing changes: the rules in
+place stay.
+
+To turn it on:
+
+1. **List the other destinations.** In `egress.conf`, list what the script
+   cannot find by itself:
+   - notification channels, such as `hooks.slack.com`, the Teams webhook host
+     or the SMTP relay;
+   - OIDC endpoints on another host than the issuer (see the issuer's
+     `.well-known/openid-configuration`);
+   - anything else Command calls.
+2. **Install the script and units.** Copy `scripts/egress.sh` to
+   `/usr/libexec/agentux-command/` (executable), and the two units in
+   `systemd/system/` to `/etc/systemd/system/`.
+3. **Check the rules before applying them:**
+
+   ```sh
+   /usr/libexec/agentux-command/egress.sh print
+   ```
+
+4. **Turn it on:**
+
+   ```sh
+   systemctl daemon-reload
+   systemctl enable --now agentux-command-egress.timer
+   ```
+
+`egress.sh off` removes the rules. Watch `journalctl -u
+agentux-command-egress` for names that stopped resolving.
+
+A host whose addresses change often, such as behind a CDN, can be refused
+between two runs. If calls to it fail with a connection error while the kernel
+log shows drops, list its published ranges in `egress.conf` instead of its
+name.
+
+**Existing installations.** Before this bundle version the network had no
+fixed range. Stop the bundle and run `podman network rm agentux-command`; the
+network is recreated with its range when the units start again. Data is in
+volumes and is kept.
+
 ### Backups
 
 All of Command's state is in PostgreSQL: event log, projections,

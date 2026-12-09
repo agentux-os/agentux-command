@@ -53,6 +53,10 @@ jobs:
             sh -n "$script"
           done
           sh tests/backup-workflow.sh
+      - name: Validate the egress rules script
+        run: |
+          sh -n deploy/scripts/egress.sh
+          sh tests/egress-workflow.sh
       - name: The Quadlet pins this version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)

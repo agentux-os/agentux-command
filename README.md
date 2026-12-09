@@ -375,8 +375,9 @@ so they are reviewed and published like the rest of it:
   `allowed_cidrs`), multicast, reserved or a metadata endpoint. It then
   connects only to the addresses it checked, with TLS verified against the
   registered name, no proxy and no redirects. Answers are limited to 1 MiB.
-  On the host, also restrict Command's egress to the peers you declare, so a
-  resolver or routing change cannot widen it.
+  On the host, also restrict Command's egress with the bundle's rules (see
+  [Egress](deploy/README.md#egress)), so a resolver or routing change cannot
+  widen it.
 - **How it runs:** Command runs the step itself; no node is involved. It
   sends the message and follows the remote task by polling, from 15 seconds
   up to 5 minutes, on the run's own record, so a restart does not lose it.

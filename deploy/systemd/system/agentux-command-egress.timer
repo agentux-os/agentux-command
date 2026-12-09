@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh AgentUX Command's egress rules
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Unit=agentux-command-egress.service
+
+[Install]
+WantedBy=timers.target
