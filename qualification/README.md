@@ -99,8 +99,8 @@ names (`agentux-command`, `agentux-command-postgres`, port 8080). It refuses
 to start if any of them exists, and removes what it created when it ends.
 
 ```sh
-qualification/staging.sh --image ghcr.io/agentux-os/agentux-command:0.3.0 \
-  --previous-image ghcr.io/agentux-os/agentux-command:0.2.1 \
+qualification/staging.sh --image ghcr.io/agentux-os/agentux-command:0.4.0 \
+  --previous-image ghcr.io/agentux-os/agentux-command:0.3.0 \
   --core-version 0.5.6 --out /tmp/qualification
 ```
 
@@ -152,6 +152,6 @@ hardware.
 what it found.
 
 ```sh
-qualification/benchmark.sh --image ghcr.io/agentux-os/agentux-command:0.3.0 \
+qualification/benchmark.sh --image ghcr.io/agentux-os/agentux-command:0.4.0 \
   --profile full --baseline previous/benchmark.json --out /tmp/benchmark
 ```

@@ -377,6 +377,14 @@ systemctl start agentux-command-postgres agentux-command
 None removes data. Take the backup in step 1 first: once migrated, the
 database is not meant for 0.2.1.
 
+**Upgrading to 0.4.0.** Nothing to do on the network. 0.4.0 adds Sonar
+reports (the README's Sonar reports section):
+- Migration 021 adds their table, `sonar_reports`, at startup. It removes
+  nothing.
+- To let paid reports be unlocked, set `AGENTUX_COMMAND_SONAR_UNLOCK_KEYS` to
+  the billing system's public keys (see `command.env.example`). Without them,
+  reports can be published and previewed, but none can be unlocked.
+
 **Rollback:** a migrated database may not suit the previous version. Stop
 Command, restore the backup from step 1, put the previous digest back and
 start it. Events taken in between are lost from the log, though nodes resend
