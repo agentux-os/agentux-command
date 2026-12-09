@@ -26,4 +26,14 @@ for (const file of expected.filter((f) => f.endsWith('.container'))) {
 const command = content[expected.indexOf('agentux-command.container')];
 if (!command.includes('/livez') || !command.includes('HealthOnFailure=kill')) throw new Error('Command must be restarted on liveness, not readiness');
 if (/^Requires=.*(nats|object-store)/m.test(command)) throw new Error('Command must not require NATS or the object store');
+// The host's egress rules (deploy/scripts/egress.sh) filter Command by its
+// fixed address, inside the network's fixed range.
+const network = content[expected.indexOf('agentux-command.network')];
+const egress = await readFile(new URL('../deploy/scripts/egress.sh', import.meta.url), 'utf8');
+const ip = command.match(/^IP=(.+)$/m)?.[1];
+const subnet = network.match(/^Subnet=(.+)$/m)?.[1];
+if (!ip || !subnet) throw new Error('Command needs a fixed IP= on a network with a fixed Subnet=');
+if (!egress.includes(`COMMAND_IP:-${ip}}`) || !egress.includes(`COMMAND_SUBNET:-${subnet}}`)) {
+  throw new Error(`egress.sh must default to Command's address ${ip} in ${subnet}`);
+}
 console.log(`validated ${expected.length} Quadlet units and persistent dependency policy`);

@@ -1,0 +1,14 @@
+[Unit]
+Description=Restrict where AgentUX Command may connect
+# The rules filter Command's fixed address; Postgres answers the peer query.
+After=agentux-command-postgres.service nftables.service
+Wants=agentux-command-postgres.service
+
+[Service]
+Type=oneshot
+Environment=COMMAND_ENV=/var/lib/agentux/command/command.env
+Environment=EGRESS_FILE=/var/lib/agentux/command/egress.conf
+ExecStart=/usr/libexec/agentux-command/egress.sh apply
+UMask=0077
+ProtectHome=true
+PrivateTmp=true
