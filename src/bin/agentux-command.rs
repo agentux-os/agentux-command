@@ -167,6 +167,14 @@ async fn run() -> Result<(), String> {
             ));
         }
     }
+    // Sonar report unlocks: the billing system's Ed25519 public keys. Without
+    // them no report can be unlocked.
+    let unlock_keys = env("AGENTUX_COMMAND_SONAR_UNLOCK_KEYS");
+    if !unlock_keys.is_empty() {
+        let keys = agentux_command::sonar_reports::UnlockKeys::parse(&unlock_keys)
+            .map_err(|e| format!("AGENTUX_COMMAND_SONAR_UNLOCK_KEYS: {e}"))?;
+        handler = handler.with_sonar_unlock_keys(keys);
+    }
     if let Some(provider) = oidc_from_env(&public_url)? {
         eprintln!(
             "operators sign in with {}",

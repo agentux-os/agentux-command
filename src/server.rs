@@ -140,6 +140,9 @@ struct Inner {
     runs: Arc<dyn missions::Store>,
     schedules: Arc<dyn schedules::Store>,
     sonar_reports: Arc<dyn sonar_reports::Store>,
+    /// The keys unlock tokens are verified against; without them nothing
+    /// can be unlocked.
+    sonar_unlock_keys: Option<sonar_reports::UnlockKeys>,
     /// Process-local low-cardinality HTTP metrics.
     metrics: Arc<Metrics>,
     /// Dedicated scrape bearer token; absent means the endpoint is disabled.
@@ -212,6 +215,7 @@ impl Handler {
                 runs: Arc::new(missions::Memory::default()),
                 schedules: Arc::new(schedules::Memory::default()),
                 sonar_reports: Arc::new(sonar_reports::Memory::default()),
+                sonar_unlock_keys: None,
                 metrics: Arc::new(Metrics::default()),
                 metrics_token: None,
                 event_sink_configured: false,
@@ -321,6 +325,12 @@ impl Handler {
         config: crate::delegation::Config,
     ) -> Self {
         self.inner.peers = Some((peers, config));
+        self
+    }
+
+    /// Accepts unlock tokens signed with one of `keys`.
+    pub fn with_sonar_unlock_keys(mut self, keys: sonar_reports::UnlockKeys) -> Self {
+        self.inner.sonar_unlock_keys = Some(keys);
         self
     }
 
@@ -4227,8 +4237,8 @@ struct SonarReportQuery {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct UnlockSonarReportBody {
-    #[serde(default, alias = "unlock_ref")]
-    unlock_ref: String,
+    #[serde(default, alias = "unlock_token")]
+    unlock_token: String,
 }
 
 async fn put_sonar_report(
@@ -4331,15 +4341,18 @@ async fn unlock_sonar_report(
         Ok(operator) => operator,
         Err(denied) => return *denied,
     };
-    let Some(payload) = parse::<UnlockSonarReportBody>(&body, 64 << 10) else {
+    let Some(keys) = s.sonar_unlock_keys.as_ref() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sonar report unlocking is not configured on this server",
+        );
+    };
+    let Some(payload) = parse::<UnlockSonarReportBody>(&body, 16 << 10) else {
         return error(StatusCode::BAD_REQUEST, "invalid JSON");
     };
-    let unlock_ref = payload.unlock_ref.trim();
-    if unlock_ref.is_empty() || unlock_ref.len() > 256 {
-        return error(
-            StatusCode::BAD_REQUEST,
-            "unlockRef is required, at most 256 bytes",
-        );
+    let token = payload.unlock_token.trim();
+    if token.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "unlockToken is required");
     }
     let unavailable = || {
         error(
@@ -4347,20 +4360,39 @@ async fn unlock_sonar_report(
             "sonar report store unavailable",
         )
     };
-    let was_unlocked = match s.sonar_reports.get(&org, &run).await {
-        Ok(record) => record.is_some_and(|r| r.unlocked),
-        Err(_) => return unavailable(),
-    };
-    let record = match s
-        .sonar_reports
-        .unlock(&org, &run, unlock_ref.to_string())
-        .await
-    {
+    let current = match s.sonar_reports.get(&org, &run).await {
         Ok(Some(record)) => record,
         Ok(None) => return error(StatusCode::NOT_FOUND, "sonar report not found"),
         Err(_) => return unavailable(),
     };
-    if !was_unlocked {
+    let unlock_ref = match keys.verify(token, &org, &run, &current.digest_sha256) {
+        Ok(reference) => reference,
+        Err(sonar_reports::TokenError::Invalid(_)) => {
+            return error(StatusCode::FORBIDDEN, "invalid unlock token");
+        }
+        Err(sonar_reports::TokenError::NotForThisReport(what)) => {
+            return error(
+                StatusCode::FORBIDDEN,
+                &format!("the unlock token is for another {what}"),
+            );
+        }
+    };
+    let record = match s
+        .sonar_reports
+        .unlock(&org, &run, &current.digest_sha256, unlock_ref)
+        .await
+    {
+        Ok(Some(record)) => record,
+        // Published again meanwhile: the token was for the content before.
+        Ok(None) => {
+            return error(
+                StatusCode::CONFLICT,
+                "the report changed meanwhile; the unlock token is for its earlier content",
+            );
+        }
+        Err(_) => return unavailable(),
+    };
+    if !current.unlocked {
         s.audit(
             &org,
             "sonar.report.unlocked",

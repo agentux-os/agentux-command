@@ -9,11 +9,40 @@ use agentux_command::auth::{NODE_COMMAND, ORGANIZATION_PUBLISH, ORGANIZATION_REA
 use agentux_command::definitions::Actor;
 use agentux_command::missions::{self, Store as _};
 use agentux_command::server::Handler;
+use agentux_command::sonar_reports::{self, UnlockKeys};
 use axum::http::StatusCode;
 use chrono::Utc;
 use serde_json::{Value, json};
 
 use common::call;
+
+// Test keys only: the billing system's Ed25519 PKCS#8 private key, and its
+// public `x`.
+const BILLING_KEY: &str = "MC4CAQAwBQYDK2VwBCIEICy2Y+dO/DWY/cO78Hm9L5pkbLoG+xvMMxRnFx26TKSC";
+const BILLING_X: &str = "FZxkw4j_2lIyxTtiZ_eyoGkAwnbQV4rF0Ad2hXqQ-Sg";
+
+/// What the billing system issues once a report is paid for.
+fn unlock_token(run: &str, digest: &Value, reference: &str) -> String {
+    use base64::Engine as _;
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(BILLING_KEY)
+        .unwrap();
+    let now = Utc::now().timestamp();
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::EdDSA),
+        &json!({
+            "aud": sonar_reports::UNLOCK_AUDIENCE,
+            "org": "acme",
+            "run": run,
+            "digest": digest,
+            "ref": reference,
+            "iat": now,
+            "exp": now + 600,
+        }),
+        &jsonwebtoken::EncodingKey::from_ed_der(&der),
+    )
+    .unwrap()
+}
 
 async fn seed_run(store: &missions::Memory, run_id: &str) {
     store
@@ -47,7 +76,9 @@ async fn seed_run(store: &missions::Memory, run_id: &str) {
 async fn sonar_report_teaser_402_unlock_and_full_lifecycle() {
     let runs = Arc::new(missions::Memory::default());
     seed_run(&runs, "run-1").await;
-    let handler = Handler::new().with_runs(runs);
+    let handler = Handler::new()
+        .with_runs(runs)
+        .with_sonar_unlock_keys(UnlockKeys::parse(BILLING_X).unwrap());
     let tokens = handler.service_tokens();
     let issue = |caps: &[&str]| TokenRequest {
         name: "t".into(),
@@ -152,19 +183,25 @@ async fn sonar_report_teaser_402_unlock_and_full_lifecycle() {
     assert_eq!(locked["error"], "report_locked");
     assert_eq!(locked["unlockRequired"], true);
 
-    // Reader without ORGANIZATION_PUBLISH cannot unlock (403).
-    let (status, _) = call(
-        &app,
-        "POST",
-        "/v1/organizations/acme/runs/run-1/sonar-report/unlock",
-        &reader,
-        Some(json!({ "unlockRef": "stripe_cs_test_1" })),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    let paid = unlock_token("run-1", &put_body["digestSha256"], "stripe_cs_test_1");
+    let unlock = |token: String, who: &str| {
+        let (app, who) = (app.clone(), who.to_string());
+        async move {
+            call(
+                &app,
+                "POST",
+                "/v1/organizations/acme/runs/run-1/sonar-report/unlock",
+                &who,
+                Some(json!({ "unlockToken": token })),
+            )
+            .await
+        }
+    };
 
-    // Publisher unlocks report (200).
-    let (status, unlocked) = call(
+    // Reader without ORGANIZATION_PUBLISH cannot unlock (403).
+    assert_eq!(unlock(paid.clone(), &reader).await.0, StatusCode::FORBIDDEN);
+    // No token, a token that is not one, or one for other content or another run.
+    let (status, _) = call(
         &app,
         "POST",
         "/v1/organizations/acme/runs/run-1/sonar-report/unlock",
@@ -172,7 +209,37 @@ async fn sonar_report_teaser_402_unlock_and_full_lifecycle() {
         Some(json!({ "unlockRef": "stripe_cs_test_1" })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        unlock("forged".into(), &publisher).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let (status, body) = unlock(
+        unlock_token("run-1", &json!("0".repeat(64)), "x"),
+        &publisher,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert!(body.to_string().contains("content"), "{body}");
+    let (status, _) = unlock(
+        unlock_token("run-2", &put_body["digestSha256"], "x"),
+        &publisher,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, still) = call(
+        &app,
+        "GET",
+        "/v1/organizations/acme/runs/run-1/sonar-report?mode=full",
+        &reader,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::PAYMENT_REQUIRED, "{still}");
+
+    // Publisher unlocks the report with the paid token (200).
+    let (status, unlocked) = unlock(paid.clone(), &publisher).await;
+    assert_eq!(status, StatusCode::OK, "{unlocked}");
     assert_eq!(unlocked["unlocked"], true);
     assert_eq!(unlocked["unlockRef"], "stripe_cs_test_1");
 
@@ -214,6 +281,8 @@ async fn sonar_report_teaser_402_unlock_and_full_lifecycle() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(relocked["unlocked"], false);
+    // The token paid for the earlier content does not unlock this one.
+    assert_eq!(unlock(paid, &publisher).await.0, StatusCode::FORBIDDEN);
     let (status, _) = call(
         &app,
         "GET",
@@ -248,4 +317,44 @@ async fn sonar_report_teaser_402_unlock_and_full_lifecycle() {
         .unwrap();
     assert_eq!(unlocked["data"]["runId"], "run-1");
     assert_eq!(unlocked["data"]["unlockRef"], "stripe_cs_test_1");
+}
+
+#[tokio::test]
+async fn without_unlock_keys_nothing_is_unlocked() {
+    let runs = Arc::new(missions::Memory::default());
+    seed_run(&runs, "run-1").await;
+    let handler = Handler::new().with_runs(runs);
+    let publisher = handler
+        .service_tokens()
+        .issue(
+            TokenRequest {
+                name: "t".into(),
+                organization_id: "acme".into(),
+                capabilities: vec![ORGANIZATION_READ.into(), ORGANIZATION_PUBLISH.into()],
+                ..TokenRequest::default()
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .secret;
+    let app = handler.router();
+    let (status, report) = call(
+        &app,
+        "PUT",
+        "/v1/organizations/acme/runs/run-1/sonar-report",
+        &publisher,
+        Some(json!({ "findings": [{ "findingId": "f-1", "severity": "low" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let (status, body) = call(
+        &app,
+        "POST",
+        "/v1/organizations/acme/runs/run-1/sonar-report/unlock",
+        &publisher,
+        Some(json!({ "unlockToken": unlock_token("run-1", &report["digestSha256"], "x") })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
 }

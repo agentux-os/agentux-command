@@ -399,6 +399,47 @@ so they are reviewed and published like the rest of it:
   - audit events `a2a.delegation.sent`, `.completed`, `.failed`,
     `.cancel_requested` and `.unresolved`, which record ids, never text.
 
+## Sonar reports
+
+A mission run can carry a Sonar security and PQC readiness report: findings
+and a CycloneDX CBOM. Reports are kept in PostgreSQL, one per run.
+
+- **Publish:** `PUT /v1/organizations/{org}/runs/{run}/sonar-report`, with
+  `node.command` or `organization.publish`, to a run the organization has.
+  The answer is the teaser.
+- **Read:** `GET …/sonar-report?mode=teaser` (the default) gives scores and
+  each finding's id, severity, sector, title and category. `mode=full` gives
+  everything, including targets, remediation and the CBOM, once the report is
+  unlocked. Before that it answers `402 Payment Required` with the teaser.
+- **Unlock:** `POST …/sonar-report/unlock` with `{"unlockToken": "…"}`, by an
+  operator with `organization.publish`.
+
+**The unlock token** comes from the billing system once the report is paid
+for. It is a JWT signed with Ed25519 (`alg` `EdDSA`), with these claims:
+
+| Claim | Value |
+| --- | --- |
+| `aud` | `agentux-command:sonar-unlock` |
+| `org`, `run` | the organization and the run |
+| `digest` | the report's `digestSha256`, from the teaser |
+| `ref` | the payment's reference, kept as the report's `unlockRef` (at most 256 bytes) |
+| `exp` | expiry, at most a day after `iat` (or after now, without `iat`) |
+
+Command checks the signature against `AGENTUX_COMMAND_SONAR_UNLOCK_KEYS`: the
+billing system's public keys, as the base64url `x` of each key's JWK,
+comma-separated while a key is rotated. Without keys, unlocking answers
+`503`. A token for another organization, run or content is refused (`403`).
+
+An unlock belongs to the content it was paid for, so the digest covers the
+findings and the CBOM:
+- publishing the same content again keeps the unlock;
+- publishing other content locks the report again;
+- if the content changes while an unlock is in flight, the unlock answers
+  `409`.
+
+Publishing is audited as `sonar.report.published`, and the first unlock of a
+report as `sonar.report.unlocked`.
+
 ## The whole workflow, end to end
 
 `tests/end_to_end.rs` runs an organization from definition to finished

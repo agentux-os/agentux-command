@@ -2454,7 +2454,7 @@ async fn sonar_reports_and_their_unlocks_survive_in_the_database() {
     assert!(reports.get("acme", "run-1").await.unwrap().is_none());
     assert!(
         reports
-            .unlock("acme", "run-1", "x".into())
+            .unlock("acme", "run-1", &"0".repeat(64), "x".into())
             .await
             .unwrap()
             .is_none()
@@ -2467,8 +2467,16 @@ async fn sonar_reports_and_their_unlocks_survive_in_the_database() {
         (90, 85, 1)
     );
 
+    // Only for the content the unlock was granted for.
+    assert!(
+        reports
+            .unlock("acme", "run-1", &"0".repeat(64), "ref-0".into())
+            .await
+            .unwrap()
+            .is_none()
+    );
     let unlocked = reports
-        .unlock("acme", "run-1", "ref-1".into())
+        .unlock("acme", "run-1", &kept.digest_sha256, "ref-1".into())
         .await
         .unwrap()
         .unwrap();
@@ -2476,7 +2484,7 @@ async fn sonar_reports_and_their_unlocks_survive_in_the_database() {
     assert!(unlocked.unlocked_at.is_some());
     // The first unlock stays.
     let again = reports
-        .unlock("acme", "run-1", "ref-2".into())
+        .unlock("acme", "run-1", &kept.digest_sha256, "ref-2".into())
         .await
         .unwrap()
         .unwrap();
