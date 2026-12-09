@@ -23,6 +23,7 @@ pub mod protocol;
 pub mod report;
 pub mod schedules;
 pub mod server;
+pub mod sonar_reports;
 
 /// Now, as RFC 3339 with the fraction it has (Go's RFC3339Nano).
 pub(crate) fn now_rfc3339() -> String {

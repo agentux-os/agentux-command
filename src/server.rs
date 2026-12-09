@@ -37,6 +37,7 @@ use crate::office::{self, OfficeRepository, ResolutionRequest};
 use crate::protocol;
 use crate::random_hex;
 use crate::schedules;
+use crate::sonar_reports;
 
 /// How long an operator's command waits for the node's answer.
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(150);
@@ -138,6 +139,7 @@ struct Inner {
     /// Missions' runs.
     runs: Arc<dyn missions::Store>,
     schedules: Arc<dyn schedules::Store>,
+    sonar_reports: Arc<sonar_reports::Memory>,
     /// Process-local low-cardinality HTTP metrics.
     metrics: Arc<Metrics>,
     /// Dedicated scrape bearer token; absent means the endpoint is disabled.
@@ -209,6 +211,7 @@ impl Handler {
                 changed: tokio::sync::Notify::new(),
                 runs: Arc::new(missions::Memory::default()),
                 schedules: Arc::new(schedules::Memory::default()),
+                sonar_reports: Arc::new(sonar_reports::Memory::default()),
                 metrics: Arc::new(Metrics::default()),
                 metrics_token: None,
                 event_sink_configured: false,
@@ -529,6 +532,14 @@ impl Handler {
                 get(list_runs).post(start_run),
             )
             .route("/v1/organizations/{org}/runs/{run}", get(get_run))
+            .route(
+                "/v1/organizations/{org}/runs/{run}/sonar-report",
+                get(get_sonar_report).put(put_sonar_report),
+            )
+            .route(
+                "/v1/organizations/{org}/runs/{run}/sonar-report/unlock",
+                post(unlock_sonar_report),
+            )
             .route(
                 "/v1/organizations/{org}/nodes/{node}/artifacts/{artifact}/{sha256}",
                 get(download_artifact),
@@ -4199,6 +4210,101 @@ async fn get_run(
         ),
         Err(e) => mission_error(e),
     }
+}
+
+#[derive(Deserialize)]
+struct SonarReportQuery {
+    mode: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnlockSonarReportBody {
+    #[serde(default, alias = "unlock_ref")]
+    unlock_ref: String,
+}
+
+async fn put_sonar_report(
+    State(s): AppState,
+    Path((org, run)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if operator_in(&s, &headers, &org, auth::NODE_COMMAND)
+        .await
+        .is_err()
+        && let Err(denied) = operator_in(&s, &headers, &org, auth::ORGANIZATION_PUBLISH).await
+    {
+        return *denied;
+    }
+    let Some(input) = parse::<sonar_reports::PublishReportInput>(&body, 4 << 20) else {
+        return error(StatusCode::BAD_REQUEST, "invalid JSON");
+    };
+    let record = s.sonar_reports.put(&org, &run, input);
+    reply(StatusCode::OK, record.teaser_view())
+}
+
+async fn get_sonar_report(
+    State(s): AppState,
+    Path((org, run)): Path<(String, String)>,
+    Query(query): Query<SonarReportQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(denied) = operator_in(&s, &headers, &org, auth::ORGANIZATION_READ).await {
+        return *denied;
+    }
+    let Some(record) = s.sonar_reports.get(&org, &run) else {
+        return error(StatusCode::NOT_FOUND, "sonar report not found");
+    };
+    let mode = query.mode.as_deref().unwrap_or("teaser");
+    match mode {
+        "teaser" => reply(StatusCode::OK, record.teaser_view()),
+        "full" => {
+            if record.unlocked {
+                reply(StatusCode::OK, record.full_view())
+            } else {
+                reply(
+                    StatusCode::PAYMENT_REQUIRED,
+                    json!({
+                        "error": "report_locked",
+                        "unlockRequired": true,
+                        "teaser": record.teaser_view(),
+                    }),
+                )
+            }
+        }
+        _ => error(StatusCode::BAD_REQUEST, "mode must be teaser or full"),
+    }
+}
+
+async fn unlock_sonar_report(
+    State(s): AppState,
+    Path((org, run)): Path<(String, String)>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(denied) = operator_in(&s, &headers, &org, auth::ORGANIZATION_PUBLISH).await {
+        return *denied;
+    }
+    let Some(payload) = parse::<UnlockSonarReportBody>(&body, 64 << 10) else {
+        return error(StatusCode::BAD_REQUEST, "invalid JSON");
+    };
+    let unlock_ref = payload.unlock_ref.trim();
+    if unlock_ref.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "unlockRef is required");
+    }
+    let Some(record) = s.sonar_reports.unlock(&org, &run, unlock_ref.to_string()) else {
+        return error(StatusCode::NOT_FOUND, "sonar report not found");
+    };
+    reply(
+        StatusCode::OK,
+        json!({
+            "unlocked": record.unlocked,
+            "unlockRef": record.unlock_ref,
+            "unlockedAt": record.unlocked_at,
+            "digestSha256": record.digest_sha256,
+        }),
+    )
 }
 
 fn is_sha256(text: &str) -> bool {
