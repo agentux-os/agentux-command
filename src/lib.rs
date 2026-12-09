@@ -5,6 +5,7 @@
 //! each node's agentuxd stays the authority for its runs, and the node's
 //! policy decides which commands it accepts.
 
+pub mod a2a;
 pub mod auth;
 pub mod catalogs;
 pub mod channel;

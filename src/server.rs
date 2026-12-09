@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use subtle::ConstantTimeEq;
 
+use crate::a2a;
 use crate::auth::{self, DemoTokens, Principal, ServiceTokens, Sessions};
 use crate::catalogs;
 use crate::channel::{Hub, SendError};
@@ -123,6 +124,10 @@ struct Inner {
     /// Held while deciding what to send a node, so two triggers never send
     /// it the same catalog at once.
     catalog_decisions: tokio::sync::Mutex<()>,
+    /// The A2A adapter's settings, when an operator turned it on.
+    a2a: Option<a2a::Config>,
+    /// A2A tasks and the runs they are.
+    a2a_tasks: Arc<dyn a2a::Store>,
     /// The database, when Command keeps its state in one: event delivery
     /// reads its outbox.
     database: Option<deadpool_postgres::Pool>,
@@ -195,6 +200,8 @@ impl Handler {
                 definitions: Arc::new(definitions::Memory::default()),
                 catalogs: Arc::new(catalogs::Memory::default()),
                 catalog_decisions: tokio::sync::Mutex::new(()),
+                a2a: None,
+                a2a_tasks: Arc::new(a2a::Memory::default()),
                 database: None,
                 changed: tokio::sync::Notify::new(),
                 runs: Arc::new(missions::Memory::default()),
@@ -222,6 +229,7 @@ impl Handler {
             .with_sessions(Arc::new(auth::PostgresSessions::new(pool.clone())))
             .with_definitions(Arc::new(definitions::Postgres::new(pool.clone())))
             .with_catalogs(Arc::new(catalogs::Postgres::new(pool.clone())))
+            .with_a2a_tasks(Arc::new(a2a::Postgres::new(pool.clone())))
             .with_runs(Arc::new(missions::Postgres::new(pool.clone())))
             .with_schedules(Arc::new(schedules::Postgres::new(pool.clone())))
             .with_stored_nodes(pool.clone())
@@ -285,9 +293,22 @@ impl Handler {
         Ok(self)
     }
 
-    /// Keeps organization definitions and their audit log in `store`.
+    /// Keeps organization catalogs and their deliveries in `store`.
     pub fn with_catalogs(mut self, store: Arc<dyn catalogs::Store>) -> Self {
         self.inner.catalogs = store;
+        self
+    }
+
+    /// Turns on the A2A adapter at `/a2a/<org>` (agentux ADR 0025). Off
+    /// unless called: without it the routes do not exist.
+    pub fn with_a2a(mut self, config: a2a::Config) -> Self {
+        self.inner.a2a = Some(config);
+        self
+    }
+
+    /// Keeps A2A tasks in `store`.
+    pub fn with_a2a_tasks(mut self, store: Arc<dyn a2a::Store>) -> Self {
+        self.inner.a2a_tasks = store;
         self
     }
 
@@ -422,7 +443,7 @@ impl Handler {
                 }
             });
         }
-        Router::new()
+        let routes = Router::new()
             .route("/healthz", get(healthz))
             .route("/office", get(office_root))
             .route("/office/", get(office_index))
@@ -520,7 +541,24 @@ impl Handler {
             .route("/v1/auth/login", get(login))
             .route("/v1/auth/callback", get(callback))
             .route("/v1/auth/logout", post(logout))
-            .route("/v1/auth/me", get(me))
+            .route("/v1/auth/me", get(me));
+        // A2A exists only where an operator turned it on.
+        let routes = if state.a2a.is_some() {
+            routes
+                .route(
+                    "/a2a/{org}/.well-known/agent-card.json",
+                    get(a2a_agent_card),
+                )
+                .route("/a2a/{org}/message:send", post(a2a_send_message))
+                .route("/a2a/{org}/tasks", get(a2a_list_tasks))
+                .route(
+                    "/a2a/{org}/tasks/{task}",
+                    get(a2a_get_task).post(a2a_cancel_task),
+                )
+        } else {
+            routes
+        };
+        routes
             .fallback(not_found)
             .method_not_allowed_fallback(not_found)
             .layer(axum::extract::DefaultBodyLimit::max(MESSAGE_LIMIT))
@@ -5063,4 +5101,548 @@ fn office_reply(kind: &str, body: Vec<u8>) -> Response {
         "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
     );
     response
+}
+
+// A2A at Command's edge, inbound (command#71, agentux ADR 0025). The
+// objects and rules are in [`a2a`]; here, who may call and what each call
+// does to runs.
+
+/// An answer in the binding's media type.
+fn a2a_reply(status: StatusCode, body: Value) -> Response {
+    let mut response = reply(status, body);
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(a2a::MEDIA_TYPE),
+    );
+    response
+}
+
+fn a2a_failure(failure: a2a::Failure) -> Response {
+    a2a_reply(
+        StatusCode::from_u16(failure.http).unwrap_or(StatusCode::BAD_REQUEST),
+        failure.body(),
+    )
+}
+
+fn a2a_version(headers: &HeaderMap) -> Result<(), Box<Response>> {
+    a2a::check_version(headers.get("a2a-version").and_then(|v| v.to_str().ok()))
+        .map_err(|f| Box::new(a2a_failure(f)))
+}
+
+/// The caller of an A2A operation: a bearer credential only, never a
+/// browser session (no page may submit on a signed-in operator's behalf),
+/// holding `capability` in `org`. A refusal to an authenticated caller goes
+/// to the organization's audit trail.
+async fn a2a_caller(
+    s: &Inner,
+    headers: &HeaderMap,
+    org: &str,
+    capability: &str,
+    operation: &str,
+) -> Result<Principal, Box<Response>> {
+    let token = bearer(headers);
+    if token.is_empty() || token.starts_with(auth::SESSION_PREFIX) {
+        return Err(Box::new(a2a_failure(a2a::Failure::of(
+            401,
+            "UNAUTHENTICATED",
+            "a bearer service token is required",
+        ))));
+    }
+    let Ok(principal) = s.operator(headers).await else {
+        return Err(Box::new(a2a_failure(a2a::Failure::of(
+            401,
+            "UNAUTHENTICATED",
+            "invalid credentials",
+        ))));
+    };
+    if !principal.can(org, capability) {
+        s.audit_as(
+            org,
+            "a2a.request.denied",
+            Actor::of(&principal.subject),
+            json!({"operation": operation, "capability": capability}),
+        )
+        .await;
+        return Err(Box::new(a2a_failure(a2a::Failure::of(
+            403,
+            "PERMISSION_DENIED",
+            "not allowed",
+        ))));
+    }
+    Ok(principal)
+}
+
+/// The organization's name and A2A skills, from its newest published
+/// definition; none without one.
+async fn a2a_published(s: &Inner, org: &str) -> Result<(String, Vec<a2a::Skill>), Box<Response>> {
+    let unavailable = |_| {
+        Box::new(a2a_failure(a2a::Failure::of(
+            503,
+            "UNAVAILABLE",
+            "definitions unavailable",
+        )))
+    };
+    let Some(published) = s
+        .definitions
+        .list(org)
+        .await
+        .map_err(unavailable)?
+        .into_iter()
+        .find(|d| d.status == "published")
+    else {
+        return Ok((org.to_string(), Vec::new()));
+    };
+    let document = s
+        .definitions
+        .get(org, published.definition_version)
+        .await
+        .map_err(unavailable)?
+        .document;
+    let name = document["organization"]["name"]
+        .as_str()
+        .unwrap_or(org)
+        .to_string();
+    Ok((name, a2a::skills(&document)))
+}
+
+/// The task as A2A shows it, latching a terminal state the first time it
+/// is seen.
+async fn a2a_project(s: &Inner, record: &mut a2a::TaskRecord, run: &missions::Run) -> Value {
+    let state = a2a::current_state(record, run);
+    if record.terminal_state.is_none() && a2a::terminal(&state) {
+        if let Err(e) = s
+            .a2a_tasks
+            .latch(&record.organization_id, &record.task_id, &state, Utc::now())
+            .await
+        {
+            eprintln!("agentux-command: a2a latch {}: {e}", record.task_id);
+        }
+        record.terminal_state = Some(state);
+    }
+    a2a::task_json(record, run)
+}
+
+async fn a2a_task(
+    s: &Inner,
+    org: &str,
+    task: &str,
+) -> Result<(a2a::TaskRecord, missions::Run), Box<Response>> {
+    let unavailable = |e: String| {
+        eprintln!("agentux-command: a2a {org}: {e}");
+        Box::new(a2a_failure(a2a::Failure::of(
+            503,
+            "UNAVAILABLE",
+            "tasks unavailable",
+        )))
+    };
+    let not_found = || {
+        Box::new(a2a_failure(a2a::Failure::a2a(
+            "TASK_NOT_FOUND",
+            "no such task",
+        )))
+    };
+    let record = s.a2a_tasks.get(org, task).await.map_err(unavailable)?;
+    let Some(record) = record else {
+        return Err(not_found());
+    };
+    match s.runs.get(org, &record.run_id).await {
+        Ok(run) => Ok((record, run)),
+        Err(missions::Error::NotFound) => Err(not_found()),
+        Err(e) => Err(unavailable(e.to_string())),
+    }
+}
+
+/// `GET /a2a/<org>/.well-known/agent-card.json`: the organization's card,
+/// for callers of the organization only (no public card).
+async fn a2a_agent_card(
+    State(s): AppState,
+    Path(org): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(denied) =
+        a2a_caller(&s, &headers, &org, auth::ORGANIZATION_READ, "GetAgentCard").await
+    {
+        return *denied;
+    }
+    let (name, skills) = match a2a_published(&s, &org).await {
+        Ok(found) => found,
+        Err(response) => return *response,
+    };
+    if skills.is_empty() {
+        return a2a_failure(a2a::Failure::of(
+            404,
+            "NOT_FOUND",
+            "this organization offers no A2A skills",
+        ));
+    }
+    let url = format!("{}/a2a/{org}", s.base_url(&headers));
+    a2a_reply(StatusCode::OK, a2a::agent_card(&name, &url, &skills))
+}
+
+/// `POST /a2a/<org>/message:send`: admits a task as a mission run. The task
+/// is answered as soon as it is admitted (a run may take hours); callers
+/// follow it with `GetTask`.
+async fn a2a_send_message(
+    State(s): AppState,
+    Path(org): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    if let Err(refused) = a2a_version(&headers) {
+        return *refused;
+    }
+    let principal = match a2a_caller(&s, &headers, &org, auth::NODE_COMMAND, "SendMessage").await {
+        Ok(p) => p,
+        Err(denied) => return *denied,
+    };
+    let Some(config) = s.a2a.clone() else {
+        return not_found().await;
+    };
+    let media = headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    if media != a2a::MEDIA_TYPE && media != "application/json" {
+        return a2a_failure(a2a::Failure::of(
+            415,
+            "INVALID_ARGUMENT",
+            "send application/a2a+json",
+        ));
+    }
+    if body.len() > a2a::MAX_BODY {
+        return a2a_failure(a2a::Failure::of(
+            413,
+            "INVALID_ARGUMENT",
+            format!("the request is over {} bytes", a2a::MAX_BODY),
+        ));
+    }
+    let Ok(request) = serde_json::from_slice::<Value>(&body) else {
+        return a2a_failure(a2a::Failure::invalid("the body is not JSON"));
+    };
+    let submission = match a2a::submission(&request) {
+        Ok(found) => found,
+        Err(failure) => return a2a_failure(failure),
+    };
+    let (_, skills) = match a2a_published(&s, &org).await {
+        Ok(found) => found,
+        Err(response) => return *response,
+    };
+    let skill = match a2a::choose(&skills, submission.skill_id.as_deref()) {
+        Ok(skill) => skill.clone(),
+        Err(failure) => return a2a_failure(failure),
+    };
+    let unavailable = |e: String| {
+        eprintln!("agentux-command: a2a {org}: {e}");
+        a2a_failure(a2a::Failure::of(503, "UNAVAILABLE", "tasks unavailable"))
+    };
+    // A resend of the same message is the same task.
+    match s
+        .a2a_tasks
+        .by_message(&org, &principal.subject, &submission.message_id)
+        .await
+    {
+        Ok(Some(mut record)) => {
+            return match s.runs.get(&org, &record.run_id).await {
+                Ok(run) => a2a_reply(
+                    StatusCode::OK,
+                    json!({"task": a2a_project(&s, &mut record, &run).await}),
+                ),
+                Err(e) => unavailable(e.to_string()),
+            };
+        }
+        Ok(None) => {}
+        Err(e) => return unavailable(e),
+    }
+    // A principal's unfinished tasks are bounded.
+    let open = match s
+        .a2a_tasks
+        .open(&org, &principal.subject, s.runs.as_ref())
+        .await
+    {
+        Ok(open) => open,
+        Err(e) => return unavailable(e),
+    };
+    let mut active = 0;
+    for (mut record, run) in open {
+        a2a_project(&s, &mut record, &run).await;
+        if record.terminal_state.is_none() {
+            active += 1;
+        }
+    }
+    if active >= config.max_active_per_principal {
+        return a2a_failure(a2a::Failure::of(
+            429,
+            "RESOURCE_EXHAUSTED",
+            format!(
+                "at most {} unfinished tasks at once",
+                config.max_active_per_principal
+            ),
+        ));
+    }
+    let run_id = a2a::run_id(&org, &principal.subject, &submission.message_id);
+    let input = missions::Input {
+        mission_id: skill.mission_id.clone(),
+        repository: skill.repository.clone(),
+        prompt: submission.prompt.clone(),
+        title: skill.name.clone(),
+        node_id: String::new(),
+    };
+    let run = match s
+        .engine()
+        .start_with_id(
+            &org,
+            input,
+            &Actor::of(&principal.subject),
+            &NodesVia(&s),
+            missions::RunIdentity {
+                run_id: run_id.clone(),
+                schedule_id: None,
+                scheduled_for: None,
+            },
+        )
+        .await
+    {
+        Ok(run) => run,
+        Err(missions::Error::Invalid(m)) => return a2a_failure(a2a::Failure::invalid(m)),
+        Err(e) => return unavailable(e.to_string()),
+    };
+    let now = Utc::now();
+    let record = a2a::TaskRecord {
+        organization_id: org.clone(),
+        task_id: format!("task-{}", crate::random_hex(16)),
+        context_id: submission
+            .context_id
+            .clone()
+            .unwrap_or_else(|| format!("ctx-{}", crate::random_hex(16))),
+        run_id,
+        principal: principal.subject.clone(),
+        skill_id: skill.id.clone(),
+        message_id: submission.message_id.clone(),
+        terminal_state: None,
+        created_at: now,
+        updated_at: now,
+    };
+    let mut record = match s.a2a_tasks.insert(record).await {
+        Ok(kept) => kept,
+        Err(e) => return unavailable(e),
+    };
+    s.audit_as(
+        &org,
+        "a2a.task.submitted",
+        Actor::of(&principal.subject),
+        json!({
+            "taskId": record.task_id, "contextId": record.context_id,
+            "runId": record.run_id, "skillId": record.skill_id,
+            "missionId": skill.mission_id,
+        }),
+    )
+    .await;
+    a2a_reply(
+        StatusCode::OK,
+        json!({"task": a2a_project(&s, &mut record, &run).await}),
+    )
+}
+
+/// `GET /a2a/<org>/tasks/<task>`.
+async fn a2a_get_task(
+    State(s): AppState,
+    Path((org, task)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(refused) = a2a_version(&headers) {
+        return *refused;
+    }
+    if let Err(denied) = a2a_caller(&s, &headers, &org, auth::ORGANIZATION_READ, "GetTask").await {
+        return *denied;
+    }
+    match a2a_task(&s, &org, &task).await {
+        Ok((mut record, run)) => {
+            a2a_reply(StatusCode::OK, a2a_project(&s, &mut record, &run).await)
+        }
+        Err(response) => *response,
+    }
+}
+
+/// `POST /a2a/<org>/tasks/<task>:cancel`: cancels the run, as an operator's
+/// cancel would (the node is asked to stop it; its policy still applies).
+async fn a2a_cancel_task(
+    State(s): AppState,
+    Path((org, task)): Path<(String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(task) = task.strip_suffix(":cancel") else {
+        return not_found().await;
+    };
+    if let Err(refused) = a2a_version(&headers) {
+        return *refused;
+    }
+    let principal = match a2a_caller(&s, &headers, &org, auth::NODE_COMMAND, "CancelTask").await {
+        Ok(p) => p,
+        Err(denied) => return *denied,
+    };
+    let (mut record, run) = match a2a_task(&s, &org, task).await {
+        Ok(found) => found,
+        Err(response) => return *response,
+    };
+    let not_cancelable = || {
+        a2a_failure(a2a::Failure::a2a(
+            "TASK_NOT_CANCELABLE",
+            "the task has already ended",
+        ))
+    };
+    a2a_project(&s, &mut record, &run).await;
+    if record.terminal_state.is_some() {
+        return not_cancelable();
+    }
+    let run = match s
+        .engine()
+        .control(
+            &org,
+            &record.run_id,
+            missions::Control::Cancel,
+            &Actor::of(&principal.subject),
+            &NodesVia(&s),
+        )
+        .await
+    {
+        Ok(run) => run,
+        Err(missions::Error::Invalid(_)) => return not_cancelable(),
+        Err(e) => {
+            eprintln!("agentux-command: a2a cancel {task}: {e}");
+            return a2a_failure(a2a::Failure::of(503, "UNAVAILABLE", "tasks unavailable"));
+        }
+    };
+    s.audit_as(
+        &org,
+        "a2a.task.cancel_requested",
+        Actor::of(&principal.subject),
+        json!({"taskId": record.task_id, "runId": record.run_id}),
+    )
+    .await;
+    a2a_reply(StatusCode::OK, a2a_project(&s, &mut record, &run).await)
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+struct A2aListQuery {
+    context_id: Option<String>,
+    status: Option<String>,
+    page_size: Option<usize>,
+    page_token: Option<String>,
+    status_timestamp_after: Option<String>,
+}
+
+/// `GET /a2a/<org>/tasks`: the organization's tasks, newest status first,
+/// a page at a time. The organization is the path's, which the caller must
+/// hold: no parameter widens it.
+async fn a2a_list_tasks(
+    State(s): AppState,
+    Path(org): Path<String>,
+    Query(query): Query<A2aListQuery>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(refused) = a2a_version(&headers) {
+        return *refused;
+    }
+    if let Err(denied) = a2a_caller(&s, &headers, &org, auth::ORGANIZATION_READ, "ListTasks").await
+    {
+        return *denied;
+    }
+    let page_size = query.page_size.unwrap_or(a2a::PAGE_SIZE);
+    if !(1..=a2a::MAX_PAGE_SIZE).contains(&page_size) {
+        return a2a_failure(a2a::Failure::invalid(format!(
+            "pageSize is 1 to {}",
+            a2a::MAX_PAGE_SIZE
+        )));
+    }
+    if let Some(state) = &query.status
+        && !matches!(
+            state.as_str(),
+            a2a::SUBMITTED
+                | a2a::WORKING
+                | a2a::COMPLETED
+                | a2a::FAILED
+                | a2a::CANCELED
+                | a2a::REJECTED
+        )
+    {
+        return a2a_failure(a2a::Failure::invalid(format!(
+            "status {state:?} is not a task state this agent reports"
+        )));
+    }
+    let after = match query.status_timestamp_after.as_deref() {
+        None | Some("") => None,
+        Some(text) => match chrono::DateTime::parse_from_rfc3339(text) {
+            Ok(t) => Some(t.with_timezone(&Utc)),
+            Err(_) => {
+                return a2a_failure(a2a::Failure::invalid(
+                    "statusTimestampAfter is an ISO 8601 time",
+                ));
+            }
+        },
+    };
+    let cursor = match query.page_token.as_deref() {
+        None | Some("") => None,
+        Some(token) => match a2a::parse_page_token(token) {
+            Some(cursor) => Some(cursor),
+            None => {
+                return a2a_failure(a2a::Failure::invalid(
+                    "pageToken is not one this agent gave",
+                ));
+            }
+        },
+    };
+    let all = match s
+        .a2a_tasks
+        .list(&org, query.context_id.as_deref(), s.runs.as_ref())
+        .await
+    {
+        Ok(all) => all,
+        Err(e) => {
+            eprintln!("agentux-command: a2a list {org}: {e}");
+            return a2a_failure(a2a::Failure::of(503, "UNAVAILABLE", "tasks unavailable"));
+        }
+    };
+    let mut matching = Vec::new();
+    for (mut record, run) in all {
+        let task = a2a_project(&s, &mut record, &run).await;
+        if query
+            .status
+            .as_ref()
+            .is_some_and(|st| task["status"]["state"] != *st)
+            || after.is_some_and(|t| run.updated_at < t)
+        {
+            continue;
+        }
+        matching.push((run.updated_at, record.task_id.clone(), task));
+    }
+    let total = matching.len();
+    let rest: Vec<_> = matching
+        .into_iter()
+        .filter(|(at, id, _)| {
+            cursor.as_ref().is_none_or(|(micros, last)| {
+                (at.timestamp_micros(), id.as_str()) < (*micros, last.as_str())
+            })
+        })
+        .collect();
+    let next = if rest.len() > page_size {
+        let (at, id, _) = &rest[page_size - 1];
+        a2a::page_token(*at, id)
+    } else {
+        String::new()
+    };
+    let tasks: Vec<Value> = rest
+        .into_iter()
+        .take(page_size)
+        .map(|(_, _, t)| t)
+        .collect();
+    a2a_reply(
+        StatusCode::OK,
+        json!({"tasks": tasks, "nextPageToken": next, "pageSize": page_size, "totalSize": total}),
+    )
 }

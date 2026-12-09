@@ -55,9 +55,11 @@ That contract is defined in [AgentUX Protocol](https://github.com/agentux-os/age
 - Durable one-time and recurring mission schedules with timezone-aware cron, missed-run and overlap policies, firing history, and run links
 - Requirement-aware node placement: missions can require agent CLIs, and runs go to the least busy ready node that reports them (see [Missions](#missions))
 - Organization tool catalogs and policies (MCP servers, skills, instructions, node policy and permission defaults), published with the definition and delivered to every node that accepts `organization.catalog.v1`, with per-node status and rollback (see [Organization catalogs](#organization-catalogs))
+- Optional A2A 1.0 (HTTP+JSON) at the edge: external agents start an organization's published missions as tasks, read, list and cancel them, under the organization's tokens, policies and audit (see [A2A](#a2a))
 
 ## Planned capabilities
 
+- **Outbound A2A delegation**: a mission step handed to a registered external agent, with SSRF and DNS-rebinding protection and reconciliation ([#71](https://github.com/agentux-os/agentux-command/issues/71), ADR 0025).
 
 ## Non-goals
 
@@ -261,6 +263,74 @@ Each node's `status` is `applied`, `pending`, `sending`,
 `catalog_stale`), `unreachable`, `unsupported`, or `none` when nothing is
 assigned. Where a node's own policy is stricter than the organization's,
 `delivery.conflicts` says which rule won.
+
+## A2A
+
+Command can speak [A2A 1.0](https://a2a-protocol.org/v1.0.1/specification/)
+over its HTTP+JSON binding, so that external agents can start an
+organization's missions
+([ADR 0025](https://github.com/agentux-os/agentux/blob/main/docs/adr/0025-a2a-at-command-edge.md)).
+It is off unless an operator sets `AGENTUX_COMMAND_A2A=on`, which needs an
+https `AGENTUX_COMMAND_PUBLIC_URL`. Nodes never speak A2A: AUXP stays the
+Command-to-node contract.
+
+**Skills.** An organization offers only what its published definition lists
+under `a2a.skills`. Each skill is one mission and the repository it works in:
+
+```json
+"a2a": {"skills": [{
+  "id": "fix-bug", "name": "Fix a bug", "description": "Fixes a reported bug in the app",
+  "mission_id": "fix", "repository": "https://git.example.org/acme/app.git",
+  "tags": ["bugs"], "examples": ["The login button does nothing"]
+}]}
+```
+
+A caller cannot choose a node, step, tool or policy, and the repository is
+never shown to callers. A definition whose skills name a missing mission, or a
+mission without a workflow, does not publish.
+
+```text
+GET  /a2a/<org>/.well-known/agent-card.json   organization.read  (no public card)
+POST /a2a/<org>/message:send                  node.command       SendMessage
+GET  /a2a/<org>/tasks/<task>                  organization.read  GetTask
+GET  /a2a/<org>/tasks                         organization.read  ListTasks (contextId, status, pageSize ≤ 100, pageToken, statusTimestampAfter)
+POST /a2a/<org>/tasks/<task>:cancel           node.command       CancelTask
+```
+
+- **Callers:** callers authenticate with an organization's service token as
+  `Bearer`. A browser session is never accepted, so no page can act for a
+  signed-in operator. Requests carry `A2A-Version: 1.0`, and anything else is
+  refused with `VERSION_NOT_SUPPORTED`. Errors use the binding's
+  `google.rpc.Status` shape, with an `ErrorInfo` reason for A2A errors.
+- **Admission:** a message has text parts only (at most 32 KiB, in a request
+  of at most 64 KiB). It names its skill in `metadata.skillId`, which may be
+  left out when there is only one. It is admitted as a run of that mission
+  under the newest published definition, with the message's text as the
+  prompt.
+  - A request refused before admission creates nothing: no task, no run.
+  - `SendMessage` answers with the task as soon as the run exists, because
+    runs can take hours. Callers follow it with `GetTask`.
+  - A resend of the same `messageId` by the same caller is the same task.
+- **Task state:** a task has its own id and context, never the run's. Its
+  state comes from the run:
+  - queued, held at a node or waiting for an approval: `TASK_STATE_SUBMITTED`;
+  - an agent step running on a node: `TASK_STATE_WORKING`;
+  - then `COMPLETED`, `FAILED`, `CANCELED`, or `REJECTED` (a gate or node
+    refused it).
+
+  A terminal state is kept, even if an operator resumes the run later. A
+  failure says only that the mission did not succeed, never the run's error.
+- **Cancelling:** `CancelTask` cancels the run as an operator would, and the
+  node's policy still applies.
+- **Limits:** a caller has at most `AGENTUX_COMMAND_A2A_MAX_ACTIVE_TASKS` (10)
+  unfinished tasks per organization; more gets 429.
+- **Audit:** the event log records `a2a.task.submitted`,
+  `a2a.task.cancel_requested` and `a2a.request.denied` (who, which task, run
+  and skill), never the message text.
+- **Not supported:** streaming, push notifications, continuing a task
+  (`taskId` in a message), non-text parts and the extended card. Outbound
+  delegation to external agents is the next step of
+  [#71](https://github.com/agentux-os/agentux-command/issues/71).
 
 ## The whole workflow, end to end
 

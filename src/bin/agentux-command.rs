@@ -113,6 +113,30 @@ async fn run() -> Result<(), String> {
     if !public_url.is_empty() {
         handler = handler.with_public_url(&public_url);
     }
+    // A2A at the edge (agentux ADR 0025): off unless turned on, and then
+    // only behind this server's own HTTPS address, which its card names.
+    match env("AGENTUX_COMMAND_A2A").as_str() {
+        "" | "off" => {}
+        "on" => {
+            if !public_url.starts_with("https://") {
+                return Err(
+                    "AGENTUX_COMMAND_A2A=on needs an https AGENTUX_COMMAND_PUBLIC_URL".into(),
+                );
+            }
+            let mut config = agentux_command::a2a::Config::default();
+            let max = env("AGENTUX_COMMAND_A2A_MAX_ACTIVE_TASKS");
+            if !max.is_empty() {
+                config.max_active_per_principal = max
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("AGENTUX_COMMAND_A2A_MAX_ACTIVE_TASKS is a positive number")?;
+            }
+            eprintln!("A2A is served at {public_url}/a2a/<organization>");
+            handler = handler.with_a2a(config);
+        }
+        other => return Err(format!("AGENTUX_COMMAND_A2A is on or off, not {other:?}")),
+    }
     if let Some(provider) = oidc_from_env(&public_url)? {
         eprintln!(
             "operators sign in with {}",
