@@ -82,6 +82,10 @@ const FILES: &[(&str, &str)] = &[
         "019_organization_catalogs.sql",
         include_str!("../../migrations/019_organization_catalogs.sql"),
     ),
+    (
+        "020_a2a_tasks.sql",
+        include_str!("../../migrations/020_a2a_tasks.sql"),
+    ),
 ];
 
 /// The migration whose tables are folded from the retained event log.
@@ -180,7 +184,7 @@ mod tests {
         assert_eq!(
             migration_versions(),
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20
             ]
         );
     }

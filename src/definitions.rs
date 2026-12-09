@@ -279,6 +279,7 @@ pub fn validate(document: &Value, organization_id: &str) -> Vec<String> {
     }
     problems.extend(crate::notify::problems(document));
     problems.extend(crate::catalogs::problems(document, organization_id));
+    problems.extend(crate::a2a::problems(document));
     problems
 }
 

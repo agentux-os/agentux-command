@@ -2269,3 +2269,118 @@ async fn catalog_assignments_and_deliveries_live_in_the_database() {
     assert_eq!(store.deliveries("acme").await.unwrap().len(), 1);
     assert!(store.deliveries("beta").await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn a2a_tasks_live_in_the_database_beside_their_runs() {
+    use agentux_command::a2a::{self, Store as _, TaskRecord};
+    use agentux_command::definitions::Actor;
+    use agentux_command::missions::{self, Run, Store as _};
+    let Some((_, pool, ..)) = store().await else {
+        return;
+    };
+    let runs = missions::Postgres::new(pool.clone());
+    let tasks = a2a::Postgres::new(pool.clone());
+    let base = chrono::Utc::now();
+    let run = |id: &str, org: &str, status: &str, minutes: i64| Run {
+        run_id: id.into(),
+        organization_id: org.into(),
+        definition_version: 1,
+        mission_id: "fix".into(),
+        workflow_id: "fix-v1".into(),
+        status: status.into(),
+        step: "implement".into(),
+        input: missions::Input::default(),
+        schedule_id: None,
+        scheduled_for: None,
+        steps: Default::default(),
+        error: String::new(),
+        run_at: None,
+        created_by: Actor::of("a2a-agent"),
+        created_at: base,
+        updated_at: base + chrono::Duration::minutes(minutes),
+        revision: 1,
+    };
+    let record = |task: &str, org: &str, run: &str, message: &str, context: &str| TaskRecord {
+        organization_id: org.into(),
+        task_id: task.into(),
+        context_id: context.into(),
+        run_id: run.into(),
+        principal: "service-token:agent".into(),
+        skill_id: "fix-bug".into(),
+        message_id: message.into(),
+        terminal_state: None,
+        created_at: base,
+        updated_at: base,
+    };
+    for r in [
+        run("r1", "acme", missions::WAITING, 1),
+        run("r2", "acme", missions::COMPLETED, 3),
+        run("r3", "acme", missions::RUNNING, 2),
+        run("rb", "beta", missions::RUNNING, 9),
+    ] {
+        assert!(runs.insert(&r).await.unwrap());
+    }
+    let first = tasks
+        .insert(record("t1", "acme", "r1", "m1", "c1"))
+        .await
+        .unwrap();
+    assert_eq!(first.task_id, "t1");
+    let resend = tasks
+        .insert(record("t1-again", "acme", "r1", "m1", "c1"))
+        .await
+        .unwrap();
+    assert_eq!(resend.task_id, "t1", "a resent message is the same task");
+    tasks
+        .insert(record("t2", "acme", "r2", "m2", "c2"))
+        .await
+        .unwrap();
+    tasks
+        .insert(record("t3", "acme", "r3", "m3", "c1"))
+        .await
+        .unwrap();
+    tasks
+        .insert(record("tb", "beta", "rb", "m1", "c1"))
+        .await
+        .unwrap();
+
+    // Newest run update first, joined with the run, kept to the organization.
+    let listed = tasks.list("acme", None, &runs).await.unwrap();
+    let order: Vec<&str> = listed.iter().map(|(t, _)| t.task_id.as_str()).collect();
+    assert_eq!(order, ["t2", "t3", "t1"]);
+    assert_eq!(listed[0].1.status, missions::COMPLETED);
+    let in_context: Vec<String> = tasks
+        .list("acme", Some("c1"), &runs)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(t, _)| t.task_id)
+        .collect();
+    assert_eq!(in_context, ["t3", "t1"]);
+    assert!(tasks.get("beta", "t1").await.unwrap().is_none());
+
+    // A latched state stays; open tasks are those without one.
+    tasks
+        .latch("acme", "t2", a2a::COMPLETED, base)
+        .await
+        .unwrap();
+    tasks.latch("acme", "t2", a2a::FAILED, base).await.unwrap();
+    assert_eq!(
+        tasks
+            .get("acme", "t2")
+            .await
+            .unwrap()
+            .unwrap()
+            .terminal_state
+            .as_deref(),
+        Some(a2a::COMPLETED)
+    );
+    let open: Vec<String> = tasks
+        .open("acme", "service-token:agent", &runs)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(t, _)| t.task_id)
+        .collect();
+    assert_eq!(open.len(), 2);
+    assert!(!open.contains(&"t2".to_string()));
+}
