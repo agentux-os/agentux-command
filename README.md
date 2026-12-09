@@ -430,6 +430,24 @@ billing system's public keys, as the base64url `x` of each key's JWK,
 comma-separated while a key is rotated. Without keys, unlocking answers
 `503`. A token for another organization, run or content is refused (`403`).
 
+**The keys.** Generate the billing key pair once, keep the private key in
+the billing system's secret store, and give Command the public one:
+
+```sh
+openssl genpkey -algorithm ed25519 -out sonar-unlock-key.pem
+openssl pkey -in sonar-unlock-key.pem -pubout -outform DER | tail -c 32 \
+  | base64 -w0 | tr '+/' '-_' | tr -d '='   # AGENTUX_COMMAND_SONAR_UNLOCK_KEYS
+```
+
+**By hand.** When a payment is confirmed outside a billing system, sign the
+token with the same key. The command needs no database, and the token is
+valid for an hour by default (`--minutes`, at most a day):
+
+```sh
+agentux-command sonar-unlock-token --key sonar-unlock-key.pem \
+  --organization acme --run run-1 --digest <digestSha256> --ref <payment reference>
+```
+
 An unlock belongs to the content it was paid for, so the digest covers the
 findings and the CBOM:
 - publishing the same content again keeps the unlock;
