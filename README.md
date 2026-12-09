@@ -642,7 +642,7 @@ assert lines[-1]["digest"] == prev
 **AgentUX Office is served at `/office/`** when `AGENTUX_COMMAND_OFFICE_DIR`
 points at its versioned bundle (the image pins it by version and checksum).
 The published image pins [Office 0.1.1](https://github.com/agentux-os/agentux-apps/releases/tag/office-v0.1.1)
-and [Console 0.1.3](https://github.com/agentux-os/agentux-apps/releases/tag/console-v0.1.3),
+and [Console 0.1.6](https://github.com/agentux-os/agentux-apps/releases/tag/console-v0.1.6),
 and serves the console at `/console/` via `AGENTUX_COMMAND_CONSOLE_DIR`. Both share
 Command's origin and OIDC session. Their browser requests use the operator's
 `HttpOnly` session cookie; each API route checks that operator's organization
