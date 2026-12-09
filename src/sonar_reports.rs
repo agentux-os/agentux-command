@@ -5,13 +5,21 @@
 //! before `mode=full` reveals exact targets, remediation guidance, and CBOM.
 //!
 //! An unlock belongs to the content it was granted for: publishing different
-//! findings or CBOM to the same run locks the report again. The `unlockRef`
-//! is recorded, not verified against a payment provider yet.
+//! findings or CBOM to the same run locks the report again.
+//!
+//! An unlock needs an unlock token: a JWT signed with Ed25519 (`EdDSA`) by the
+//! billing system once the report is paid for, verified against the public
+//! keys Command is configured with ([`UnlockKeys`]). Its claims name what was
+//! paid for: `org`, `run`, `digest` (the report's `digestSha256`) and `ref`
+//! (the payment, kept as the `unlockRef`), with `aud` [`UNLOCK_AUDIENCE`] and
+//! `exp`. Without keys, nothing can be unlocked.
 
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 use async_trait::async_trait;
+use base64::Engine as _;
+use jsonwebtoken::{Algorithm, DecodingKey, Validation};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -168,6 +176,115 @@ impl SonarReportRecord {
     }
 }
 
+/// The audience an unlock token is issued for.
+pub const UNLOCK_AUDIENCE: &str = "agentux-command:sonar-unlock";
+
+/// How long an unlock token may say it is valid, at most.
+const UNLOCK_TOKEN_MAX_LIFETIME_SECONDS: i64 = 24 * 60 * 60;
+
+/// The public keys unlock tokens are verified against: more than one while
+/// the billing system's key is rotated.
+#[derive(Clone)]
+pub struct UnlockKeys(Vec<DecodingKey>);
+
+impl std::fmt::Debug for UnlockKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UnlockKeys({})", self.0.len())
+    }
+}
+
+/// Why an unlock token was refused.
+#[derive(Debug, PartialEq, Eq)]
+pub enum TokenError {
+    /// Not a token signed by a configured key, for this audience, unexpired.
+    Invalid(String),
+    /// Signed, but for another organization, run or content.
+    NotForThisReport(&'static str),
+}
+
+#[derive(Deserialize)]
+struct UnlockClaims {
+    org: String,
+    run: String,
+    digest: String,
+    #[serde(rename = "ref")]
+    reference: String,
+    exp: i64,
+    #[serde(default)]
+    iat: Option<i64>,
+}
+
+impl UnlockKeys {
+    /// Ed25519 public keys, comma-separated, each as the base64url `x` of its
+    /// JWK (the 32 raw key bytes).
+    pub fn parse(list: &str) -> Result<Self, String> {
+        let mut keys = Vec::new();
+        for x in list.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+            let raw = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .decode(x.trim_end_matches('='))
+                .map_err(|_| format!("sonar unlock key is not base64url: {x}"))?;
+            if raw.len() != 32 {
+                return Err(format!(
+                    "sonar unlock key is not an Ed25519 public key: {x}"
+                ));
+            }
+            keys.push(DecodingKey::from_ed_der(&raw));
+        }
+        if keys.is_empty() {
+            return Err("no sonar unlock key given".into());
+        }
+        Ok(Self(keys))
+    }
+
+    /// The payment reference of a token that unlocks `org`'s report for
+    /// `run` with this `digest`.
+    pub fn verify(
+        &self,
+        token: &str,
+        org: &str,
+        run: &str,
+        digest: &str,
+    ) -> Result<String, TokenError> {
+        let mut validation = Validation::new(Algorithm::EdDSA);
+        validation.set_audience(&[UNLOCK_AUDIENCE]);
+        validation.set_required_spec_claims(&["exp", "aud"]);
+        validation.leeway = 60;
+        let mut last = String::from("no key");
+        let mut claims = None;
+        for key in &self.0 {
+            match jsonwebtoken::decode::<UnlockClaims>(token, key, &validation) {
+                Ok(data) => {
+                    claims = Some(data.claims);
+                    break;
+                }
+                Err(e) => last = e.to_string(),
+            }
+        }
+        let claims = claims.ok_or(TokenError::Invalid(last))?;
+        let now = chrono::Utc::now().timestamp();
+        let issued = claims.iat.unwrap_or(now);
+        if claims.exp - issued.min(now) > UNLOCK_TOKEN_MAX_LIFETIME_SECONDS {
+            return Err(TokenError::Invalid("valid for more than a day".into()));
+        }
+        if claims.org != org {
+            return Err(TokenError::NotForThisReport("organization"));
+        }
+        if claims.run != run {
+            return Err(TokenError::NotForThisReport("run"));
+        }
+        if claims.digest != digest {
+            return Err(TokenError::NotForThisReport("content"));
+        }
+        let reference = claims.reference.trim();
+        if reference.is_empty() || reference.len() > 256 {
+            return Err(TokenError::Invalid(
+                "ref is required, at most 256 bytes".into(),
+            ));
+        }
+        Ok(reference.to_string())
+    }
+}
+
 pub type StoreResult<T> = std::result::Result<T, String>;
 
 /// Where reports and their unlocks are kept.
@@ -177,11 +294,13 @@ pub trait Store: Send + Sync {
     /// only if the content (its digest) is the same.
     async fn put(&self, record: SonarReportRecord) -> StoreResult<SonarReportRecord>;
     async fn get(&self, org: &str, run: &str) -> StoreResult<Option<SonarReportRecord>>;
-    /// Unlocks the run's report; the first unlock stays. `None` without a report.
+    /// Unlocks the run's report if its content still has `digest`; the
+    /// first unlock stays. `None` without such a report.
     async fn unlock(
         &self,
         org: &str,
         run: &str,
+        digest: &str,
         unlock_ref: String,
     ) -> StoreResult<Option<SonarReportRecord>>;
 }
@@ -226,10 +345,14 @@ impl Store for Memory {
         &self,
         org: &str,
         run: &str,
+        digest: &str,
         unlock_ref: String,
     ) -> StoreResult<Option<SonarReportRecord>> {
         let mut guard = self.lock();
-        let Some(rec) = guard.get_mut(&(org.to_string(), run.to_string())) else {
+        let Some(rec) = guard
+            .get_mut(&(org.to_string(), run.to_string()))
+            .filter(|rec| rec.digest_sha256 == digest)
+        else {
             return Ok(None);
         };
         if !rec.unlocked {
@@ -348,6 +471,7 @@ impl Store for Postgres {
         &self,
         org: &str,
         run: &str,
+        digest: &str,
         unlock_ref: String,
     ) -> StoreResult<Option<SonarReportRecord>> {
         let client = self.pool.get().await.map_err(storage)?;
@@ -357,10 +481,10 @@ impl Store for Postgres {
                     "UPDATE sonar_reports SET
                          unlock_ref = COALESCE(unlock_ref, $3),
                          unlocked_at = COALESCE(unlocked_at, $4)
-                     WHERE organization_id = $1 AND run_id = $2
+                     WHERE organization_id = $1 AND run_id = $2 AND digest_sha256 = $5
                      RETURNING {COLUMNS}"
                 ),
-                &[&org, &run, &unlock_ref, &chrono::Utc::now()],
+                &[&org, &run, &unlock_ref, &chrono::Utc::now(), &digest],
             )
             .await
             .map_err(storage)?;
@@ -424,7 +548,7 @@ mod tests {
         assert!(teaser.get("cbom").is_none());
 
         let unlocked = store
-            .unlock("acme", "run-1", "stripe_pi_123".into())
+            .unlock("acme", "run-1", &rec.digest_sha256, "stripe_pi_123".into())
             .await
             .unwrap()
             .unwrap();
@@ -456,9 +580,23 @@ mod tests {
             .unwrap();
         assert!(!relocked.unlocked);
         assert!(relocked.unlock_ref.is_none());
+        // An unlock for the old content does not apply to the new one.
+        assert!(
+            store
+                .unlock("acme", "run-1", &rec.digest_sha256, "stripe_pi_456".into())
+                .await
+                .unwrap()
+                .is_none()
+        );
         store
-            .unlock("acme", "run-1", "stripe_pi_456".into())
+            .unlock(
+                "acme",
+                "run-1",
+                &relocked.digest_sha256,
+                "stripe_pi_456".into(),
+            )
             .await
+            .unwrap()
             .unwrap();
         let mut cbom = sample_input();
         cbom.findings.pop();
@@ -472,10 +610,127 @@ mod tests {
         // No report, nothing to unlock.
         assert!(
             store
-                .unlock("acme", "run-2", "x".into())
+                .unlock("acme", "run-2", &rec.digest_sha256, "x".into())
                 .await
                 .unwrap()
                 .is_none()
         );
+    }
+
+    // Test keys only: Ed25519 PKCS#8 private keys and their public `x`.
+    const BILLING_KEY: &str = "MC4CAQAwBQYDK2VwBCIEICy2Y+dO/DWY/cO78Hm9L5pkbLoG+xvMMxRnFx26TKSC";
+    const BILLING_X: &str = "FZxkw4j_2lIyxTtiZ_eyoGkAwnbQV4rF0Ad2hXqQ-Sg";
+    const OTHER_KEY: &str = "MC4CAQAwBQYDK2VwBCIEIGIL2cLC8PHAJXUMQayIC19tQj7SvsLVumrkoDPmKMqd";
+    const OTHER_X: &str = "oRNtuCvxgT4B8h4iBRvkdwOca8AbzD6GZ1Pp7xMxc1c";
+
+    fn token(key: &str, claims: Value) -> String {
+        let der = base64::engine::general_purpose::STANDARD
+            .decode(key)
+            .unwrap();
+        jsonwebtoken::encode(
+            &jsonwebtoken::Header::new(Algorithm::EdDSA),
+            &claims,
+            &jsonwebtoken::EncodingKey::from_ed_der(&der),
+        )
+        .unwrap()
+    }
+
+    fn claims(digest: &str) -> Value {
+        let now = chrono::Utc::now().timestamp();
+        json!({
+            "aud": UNLOCK_AUDIENCE,
+            "org": "acme",
+            "run": "run-1",
+            "digest": digest,
+            "ref": "pay_1",
+            "iat": now,
+            "exp": now + 600,
+        })
+    }
+
+    #[test]
+    fn unlock_tokens_are_checked_for_signature_audience_expiry_and_report() {
+        let digest = "d".repeat(64);
+        let keys = UnlockKeys::parse(BILLING_X).unwrap();
+        let verify = |t: &str| keys.verify(t, "acme", "run-1", &digest);
+
+        assert_eq!(
+            verify(&token(BILLING_KEY, claims(&digest))),
+            Ok("pay_1".into())
+        );
+
+        // Another key, until it is configured too (rotation).
+        let other = token(OTHER_KEY, claims(&digest));
+        assert!(matches!(verify(&other), Err(TokenError::Invalid(_))));
+        let rotating = UnlockKeys::parse(&format!("{BILLING_X},{OTHER_X}")).unwrap();
+        assert_eq!(
+            rotating.verify(&other, "acme", "run-1", &digest),
+            Ok("pay_1".into())
+        );
+
+        let mutate = |f: &dyn Fn(&mut Value)| {
+            let mut c = claims(&digest);
+            f(&mut c);
+            verify(&token(BILLING_KEY, c))
+        };
+        let now = chrono::Utc::now().timestamp();
+        assert!(matches!(
+            mutate(&|c| c["aud"] = json!("other")),
+            Err(TokenError::Invalid(_))
+        ));
+        assert!(matches!(
+            mutate(&|c| c
+                .as_object_mut()
+                .unwrap()
+                .remove("aud")
+                .map(|_| ())
+                .unwrap()),
+            Err(TokenError::Invalid(_))
+        ));
+        assert!(matches!(
+            mutate(&|c| c["exp"] = json!(now - 3600)),
+            Err(TokenError::Invalid(_))
+        ));
+        assert!(matches!(
+            mutate(&|c| c["exp"] = json!(now + 3 * 24 * 3600)),
+            Err(TokenError::Invalid(_))
+        ));
+        assert!(matches!(
+            mutate(&|c| {
+                c.as_object_mut().unwrap().remove("iat");
+                c["exp"] = json!(now + 2 * 24 * 3600);
+            }),
+            Err(TokenError::Invalid(_))
+        ));
+        assert!(matches!(
+            mutate(&|c| c["ref"] = json!(" ")),
+            Err(TokenError::Invalid(_))
+        ));
+        assert_eq!(
+            mutate(&|c| c["org"] = json!("beta")),
+            Err(TokenError::NotForThisReport("organization"))
+        );
+        assert_eq!(
+            mutate(&|c| c["run"] = json!("run-2")),
+            Err(TokenError::NotForThisReport("run"))
+        );
+        assert_eq!(
+            mutate(&|c| c["digest"] = json!("e".repeat(64))),
+            Err(TokenError::NotForThisReport("content"))
+        );
+        // Not a token, or altered.
+        assert!(matches!(verify("not-a-token"), Err(TokenError::Invalid(_))));
+        let good = token(BILLING_KEY, claims(&digest));
+        let (head, sig) = good.rsplit_once('.').unwrap();
+        let forged = format!("{}.{}", head.replace('a', "b"), sig);
+        assert!(matches!(verify(&forged), Err(TokenError::Invalid(_))));
+    }
+
+    #[test]
+    fn unlock_keys_are_ed25519_public_keys() {
+        assert!(UnlockKeys::parse("").is_err());
+        assert!(UnlockKeys::parse("not base64!").is_err());
+        assert!(UnlockKeys::parse("AAAA").is_err());
+        assert!(UnlockKeys::parse(&format!("{BILLING_X}, {BILLING_X}=")).is_ok());
     }
 }
