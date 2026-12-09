@@ -187,6 +187,7 @@ async fn channels_carry_approvals_and_decide_them_exactly_once() {
         .unwrap();
 
     // A mission's gate asks for an approval; its detail stays out of messages.
+    let now = Utc::now();
     store
         .apply_event(Event {
             event_id: "gate-1-requested".into(),
@@ -195,7 +196,7 @@ async fn channels_carry_approvals_and_decide_them_exactly_once() {
             node_id: "command.gate.r1".into(),
             run_id: "r1".into(),
             sequence: 1,
-            occurred_at: "2026-12-08T12:00:00Z".into(),
+            occurred_at: (now - chrono::Duration::seconds(5)).to_rfc3339(),
             data: Some(json!({
                 "id": "gate-1", "runId": "r1", "missionId": "ship", "action": "approval",
                 "title": "Ship a release: review", "detail": "token=hunter2"
@@ -206,7 +207,6 @@ async fn channels_carry_approvals_and_decide_them_exactly_once() {
         .unwrap();
     let recorder = Arc::new(Recorder::default());
     let worker = worker(&pool, defs, recorder.clone(), Arc::default());
-    let now = at("2026-12-08T12:00:05Z");
     worker.tick(now).await.unwrap();
     let sent = recorder.take();
     let mut sent = sent;
