@@ -55,11 +55,10 @@ That contract is defined in [AgentUX Protocol](https://github.com/agentux-os/age
 - Durable one-time and recurring mission schedules with timezone-aware cron, missed-run and overlap policies, firing history, and run links
 - Requirement-aware node placement: missions can require agent CLIs, and runs go to the least busy ready node that reports them (see [Missions](#missions))
 - Organization tool catalogs and policies (MCP servers, skills, instructions, node policy and permission defaults), published with the definition and delivered to every node that accepts `organization.catalog.v1`, with per-node status and rollback (see [Organization catalogs](#organization-catalogs))
-- Optional A2A 1.0 (HTTP+JSON) at the edge: external agents start an organization's published missions as tasks, read, list and cancel them, under the organization's tokens, policies and audit (see [A2A](#a2a))
+- Optional A2A 1.0 (HTTP+JSON) at the edge: external agents start an organization's published missions as tasks, read, list and cancel them, under the organization's tokens, policies and audit; and `delegate` steps hand work to external agents the definition declares (see [A2A](#a2a))
 
 ## Planned capabilities
 
-- **Outbound A2A delegation**: a mission step handed to a registered external agent, with SSRF and DNS-rebinding protection and reconciliation ([#71](https://github.com/agentux-os/agentux-command/issues/71), ADR 0025).
 
 ## Non-goals
 
@@ -328,9 +327,76 @@ POST /a2a/<org>/tasks/<task>:cancel           node.command       CancelTask
   `a2a.task.cancel_requested` and `a2a.request.denied` (who, which task, run
   and skill), never the message text.
 - **Not supported:** streaming, push notifications, continuing a task
-  (`taskId` in a message), non-text parts and the extended card. Outbound
-  delegation to external agents is the next step of
-  [#71](https://github.com/agentux-os/agentux-command/issues/71).
+  (`taskId` in a message), non-text parts and the extended card.
+
+### Delegating to external agents
+
+A workflow step can hand work to an external A2A agent
+([ADR 0029](https://github.com/agentux-os/agentux/blob/main/docs/adr/0029-a2a-outbound-delegation.md)).
+This is off unless an operator sets `AGENTUX_COMMAND_A2A_OUTBOUND=on` and
+`AGENTUX_COMMAND_A2A_SECRETS_DIR`. Where it is off, a `delegate` step fails
+with that reason rather than being skipped.
+
+**Peers.** The agents an organization may call are declared in its definition,
+so they are reviewed and published like the rest of it:
+
+```json
+"a2a": {"peers": [{
+  "id": "vendor", "url": "https://agents.example.org/a2a",
+  "skills": ["classify"], "secret": "vendor-token"
+}]}
+```
+
+- **Credential:** the peer's bearer credential is the file named by `secret`
+  in the secrets directory. It is read at each call, so replacing the file
+  rotates it.
+- **What publishing refuses:**
+  - a URL that is not `https`;
+  - an IP address instead of a hostname;
+  - credentials, a query or a fragment in the URL;
+  - a port other than 443 unless `"port"` says so.
+- **Internal peers:** a peer inside the network lists the narrow private
+  ranges it may resolve to in `allowed_cidrs` (within 10/8, 172.16/12,
+  192.168/16, 100.64/10 or fc00::/7).
+
+**The step:**
+
+```json
+{ "id": "triage", "kind": "delegate", "peer_id": "vendor", "skill_id": "classify",
+  "instructions": "Classify the reported problem.", "send_input": true,
+  "timeout_minutes": 60, "next": ["review"] }
+```
+
+- **What is sent:** only `instructions`, plus the run's prompt when
+  `send_input` is true. The repository, node names, paths, tokens and files
+  stay inside. Put a gate before the step if a person must approve sending.
+- **The connection:** before each call, Command resolves the peer's name and
+  refuses the call if any address is loopback, link-local, private (outside
+  `allowed_cidrs`), multicast, reserved or a metadata endpoint. It then
+  connects only to the addresses it checked, with TLS verified against the
+  registered name, no proxy and no redirects. Answers are limited to 1 MiB.
+  On the host, also restrict Command's egress to the peers you declare, so a
+  resolver or routing change cannot widen it.
+- **How it runs:** Command runs the step itself; no node is involved. It
+  sends the message and follows the remote task by polling, from 15 seconds
+  up to 5 minutes, on the run's own record, so a restart does not lose it.
+  - A call that does not get through is retried with the same `messageId`.
+  - A refusal fails the step.
+  - An operator's resume sends a new message.
+- **Cancelling:** when the deadline passes, when the peer asks for input or
+  authentication, or when the run is cancelled, Command asks the peer to
+  cancel, then checks until the task has ended. After an hour without
+  confirmation, the step reports the delegation unresolved and emits
+  `a2a.delegation.unresolved`, which notification routes can send to a
+  channel.
+- **What comes back:** the answer's text (up to 64 KiB), and the names and
+  types of other parts, is kept on the step for operators. It is not passed
+  to later steps, and nothing it links to is fetched.
+- **Limits and audit:**
+  - at most `AGENTUX_COMMAND_A2A_MAX_DELEGATIONS` (10) delegations in flight
+    per organization;
+  - audit events `a2a.delegation.sent`, `.completed`, `.failed`,
+    `.cancel_requested` and `.unresolved`, which record ids, never text.
 
 ## The whole workflow, end to end
 

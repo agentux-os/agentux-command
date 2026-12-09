@@ -33,6 +33,7 @@ reviewed, versioned and published like the rest of it:
 
 | Event | When |
 |---|---|
+| `a2a.delegation.unresolved` | An external agent never confirmed that a task Command cancelled had ended |
 | `approval.requested` | A mission's gate or a node's tool call or plan waits for a decision |
 | `mission.run.failed` | A mission run failed |
 | `mission.run.step_failed` | A step failed (it may still be retried) |

@@ -137,6 +137,36 @@ async fn run() -> Result<(), String> {
         }
         other => return Err(format!("AGENTUX_COMMAND_A2A is on or off, not {other:?}")),
     }
+    // Delegate steps calling external agents (agentux ADR 0029): off unless
+    // turned on, with the directory their credentials are files in.
+    match env("AGENTUX_COMMAND_A2A_OUTBOUND").as_str() {
+        "" | "off" => {}
+        "on" => {
+            let dir = env("AGENTUX_COMMAND_A2A_SECRETS_DIR");
+            if dir.is_empty() || !std::path::Path::new(&dir).is_dir() {
+                return Err("AGENTUX_COMMAND_A2A_OUTBOUND=on needs AGENTUX_COMMAND_A2A_SECRETS_DIR, a directory".into());
+            }
+            let mut config = agentux_command::delegation::Config::default();
+            let max = env("AGENTUX_COMMAND_A2A_MAX_DELEGATIONS");
+            if !max.is_empty() {
+                config.max_in_flight = max
+                    .parse()
+                    .ok()
+                    .filter(|n| *n > 0)
+                    .ok_or("AGENTUX_COMMAND_A2A_MAX_DELEGATIONS is a positive number")?;
+            }
+            eprintln!("delegate steps may call the external agents organizations declare");
+            handler = handler.with_delegation(
+                std::sync::Arc::new(agentux_command::delegation::Https::new(dir.into())),
+                config,
+            );
+        }
+        other => {
+            return Err(format!(
+                "AGENTUX_COMMAND_A2A_OUTBOUND is on or off, not {other:?}"
+            ));
+        }
+    }
     if let Some(provider) = oidc_from_env(&public_url)? {
         eprintln!(
             "operators sign in with {}",

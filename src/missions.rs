@@ -27,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
 use crate::definitions::{self, Actor};
+use crate::delegation::{self, CallError, Peer, Peers};
 use crate::office::{self, OfficeRepository};
 
 /// How often a waiting agent step asks its node, when no event came.
@@ -35,6 +36,15 @@ const RECONCILE_AFTER: i64 = 60;
 const RETRY_NODE_AFTER: i64 = 30;
 /// How long an agent step may run before it is given up.
 const STEP_TIMEOUT_HOURS: i64 = 24;
+/// A delegation asks its peer again after this long, doubling up to
+/// `POLL_MAX` (agentux ADR 0029).
+const POLL_FIRST: i64 = 15;
+const POLL_MAX: i64 = 300;
+/// How long a cancelled delegation is checked before it is reported
+/// unresolved.
+const RECONCILE_MINUTES: i64 = 60;
+/// The most result text a delegation keeps.
+const EVIDENCE_LIMIT: usize = 64 * 1024;
 
 pub const RUNNING: &str = "running";
 pub const WAITING: &str = "waiting";
@@ -89,6 +99,54 @@ pub struct Step {
     pub finished_at: Option<DateTime<Utc>>,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// A `delegate` step's call to an external agent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegation: Option<Delegation>,
+}
+
+/// A `delegate` step's remote task (agentux ADR 0029).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Delegation {
+    pub peer_id: String,
+    pub skill_id: String,
+    /// The same for every send of one attempt, so a peer may deduplicate.
+    pub message_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub remote_task_id: String,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub remote_context_id: String,
+    /// The remote task's state, as the peer last reported it.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub remote_state: String,
+    pub deadline: Option<DateTime<Utc>>,
+    /// Seconds until the next call, doubling up to a limit.
+    pub poll_after: i64,
+    /// Calls made to send the message.
+    pub sends: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cancel_requested_at: Option<DateTime<Utc>>,
+    /// Why Command asked the peer to cancel.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cancel_reason: String,
+    /// The peer never confirmed that a cancelled task ended.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unresolved: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<Evidence>,
+}
+
+/// What a peer answered, kept for operators and passed to no other step.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Evidence {
+    /// The answer's text parts.
+    pub text: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
+    /// Other parts, by media type and name only: never fetched.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_parts: Vec<Value>,
 }
 
 /// A mission's run.
@@ -181,6 +239,12 @@ pub trait Store: Send + Sync {
     /// Runs the engine still drives (running or waiting), in an
     /// organization or in all.
     async fn active(&self, organization_id: Option<&str>) -> Result<Vec<Run>, Error>;
+    /// Cancelled runs with something left to check: a delegation whose
+    /// cancellation the peer has not confirmed. None in a store that keeps
+    /// no such runs.
+    async fn reconciling(&self) -> Result<Vec<Run>, Error> {
+        Ok(Vec::new())
+    }
 }
 
 /// Runs in memory: the demo server and tests.
@@ -243,6 +307,15 @@ impl Store for Memory {
             .values()
             .filter(|r| org.is_none_or(|o| r.organization_id == o))
             .filter(|r| matches!(r.status.as_str(), RUNNING | WAITING))
+            .cloned()
+            .collect())
+    }
+
+    async fn reconciling(&self) -> Result<Vec<Run>, Error> {
+        Ok(self
+            .lock()
+            .values()
+            .filter(|r| r.status == CANCELLED && r.run_at.is_some())
             .cloned()
             .collect())
     }
@@ -327,6 +400,17 @@ impl Store for Postgres {
             .query(
                 "SELECT doc FROM mission_runs WHERE status IN ('running', 'waiting') AND ($1::text IS NULL OR organization_id = $1)",
                 &[&org],
+            )
+            .await?;
+        Ok(rows.iter().map(|r| r.get::<_, Json<Run>>(0).0).collect())
+    }
+
+    async fn reconciling(&self) -> Result<Vec<Run>, Error> {
+        let client = self.pool.get().await?;
+        let rows = client
+            .query(
+                "SELECT doc FROM mission_runs WHERE status = 'cancelled' AND doc->>'runAt' IS NOT NULL",
+                &[],
             )
             .await?;
         Ok(rows.iter().map(|r| r.get::<_, Json<Run>>(0).0).collect())
@@ -431,6 +515,8 @@ pub struct Engine {
     store: Arc<dyn Store>,
     definitions: Arc<dyn definitions::Store>,
     office: Arc<dyn OfficeRepository>,
+    /// External agents, when outbound A2A is on.
+    peers: Option<(Arc<dyn Peers>, delegation::Config)>,
 }
 
 /// The engine's own actor, for transitions nobody asked for.
@@ -455,7 +541,14 @@ impl Engine {
             store,
             definitions,
             office,
+            peers: None,
         }
+    }
+
+    /// Lets `delegate` steps call external agents (agentux ADR 0029).
+    pub fn with_peers(mut self, peers: Arc<dyn Peers>, config: delegation::Config) -> Self {
+        self.peers = Some((peers, config));
+        self
     }
 
     pub fn store(&self) -> &Arc<dyn Store> {
@@ -677,6 +770,7 @@ impl Engine {
                     run = match kind.as_str() {
                         "agent" => self.agent_step(run, state, &document, nodes).await?,
                         "gate" => self.gate_step(run, state, &document, &spec).await?,
+                        "delegate" => self.delegate_step(run, state, &document, &spec).await?,
                         _ => {
                             let now = Utc::now();
                             let step = Step {
@@ -1241,6 +1335,8 @@ impl Engine {
                 }
                 run.status = CANCELLED.into();
                 run.run_at = None;
+                // A delegation out keeps the run's record checked after it ends.
+                self.cancel_delegation(&mut run).await;
                 self.commit(run, "mission.run.cancelled", actor).await
             }
         }
@@ -1271,6 +1367,7 @@ impl Engine {
                 Err(e) => eprintln!("agentux-command: missions: {e}"),
             }
         }
+        self.reconcile_cancelled().await;
         moved
     }
 }
@@ -1288,4 +1385,601 @@ fn node_run_id(result: &Value) -> String {
     .find_map(|v| v.as_str())
     .unwrap_or_default()
     .to_string()
+}
+
+// Delegate steps (command#71, agentux ADR 0029): Command calls an external
+// agent the definition declares, keeps what it answers as evidence, and
+// never holds a call open across ticks.
+impl Engine {
+    async fn delegate_step(
+        &self,
+        mut run: Run,
+        mut state: Step,
+        document: &Value,
+        spec: &Value,
+    ) -> Result<Run, Error> {
+        let now = Utc::now();
+        if run.run_at.is_some_and(|at| at > now) {
+            return Ok(run);
+        }
+        let Some((peers, config)) = self.peers.clone() else {
+            return self
+                .fail_delegate(run, state, "outbound A2A delegation is off on this server")
+                .await;
+        };
+        let peer_id = spec["peer_id"].as_str().unwrap_or_default();
+        let Some(peer) = delegation::peer(document, peer_id) else {
+            return self
+                .fail_delegate(run, state, &format!("peer {peer_id:?} is not declared"))
+                .await;
+        };
+        match state.status.as_str() {
+            "" => {
+                let in_flight = self
+                    .store
+                    .active(Some(&run.organization_id))
+                    .await?
+                    .iter()
+                    .filter(|r| r.run_id != run.run_id && delegating(r))
+                    .count();
+                if in_flight >= config.max_in_flight {
+                    return self
+                        .wait_for_node(
+                            run,
+                            &format!("waiting: {in_flight} delegations are in flight in this organization"),
+                        )
+                        .await;
+                }
+                let attempt = state.attempt.max(0) + 1;
+                let minutes = spec["timeout_minutes"]
+                    .as_i64()
+                    .unwrap_or(delegation::DEFAULT_TIMEOUT_MINUTES)
+                    .clamp(1, delegation::MAX_TIMEOUT_MINUTES);
+                state = Step {
+                    kind: "delegate".into(),
+                    status: "sending".into(),
+                    attempt,
+                    started_at: Some(now),
+                    delegation: Some(Delegation {
+                        peer_id: peer.id.clone(),
+                        skill_id: spec["skill_id"].as_str().unwrap_or_default().into(),
+                        message_id: format!("{}:{}:{attempt}", run.run_id, run.step),
+                        deadline: Some(now + Duration::minutes(minutes)),
+                        poll_after: POLL_FIRST,
+                        ..Delegation::default()
+                    }),
+                    ..Step::default()
+                };
+                run.status = RUNNING.into();
+                run.error.clear();
+                self.send(run, state, &peer, peers.as_ref(), spec, true)
+                    .await
+            }
+            "sending" => {
+                self.send(run, state, &peer, peers.as_ref(), spec, false)
+                    .await
+            }
+            "waiting" => {
+                let d = state.delegation.clone().unwrap_or_default();
+                if d.deadline.is_some_and(|at| now > at) {
+                    return self
+                        .request_cancel(
+                            run,
+                            state,
+                            &peer,
+                            peers.as_ref(),
+                            "the step's deadline passed",
+                        )
+                        .await;
+                }
+                let path = format!("/tasks/{}", d.remote_task_id);
+                match peers.call(&peer, &path, None).await {
+                    Ok(answer) => {
+                        let task = if answer["task"].is_object() {
+                            &answer["task"]
+                        } else {
+                            &answer
+                        };
+                        self.on_task(run, state, &peer, peers.as_ref(), task).await
+                    }
+                    Err(CallError::Retry(why)) => self.later(run, state, &why).await,
+                    Err(CallError::Fail(why)) => self.fail_delegate(run, state, &why).await,
+                }
+            }
+            "cancel_pending" => self.reconcile(run, state, &peer, peers.as_ref()).await,
+            _ => Ok(run),
+        }
+    }
+
+    /// Sends the step's message, or sends it again after a failed call.
+    async fn send(
+        &self,
+        mut run: Run,
+        mut state: Step,
+        peer: &Peer,
+        peers: &dyn Peers,
+        spec: &Value,
+        first: bool,
+    ) -> Result<Run, Error> {
+        let now = Utc::now();
+        let mut d = state.delegation.clone().unwrap_or_default();
+        if d.deadline.is_some_and(|at| now > at) {
+            return self
+                .fail_delegate(
+                    run,
+                    state,
+                    "the peer was not reached before the step's deadline",
+                )
+                .await;
+        }
+        d.sends += 1;
+        state.delegation = Some(d.clone());
+        // Reserve the run before the call, as an agent step does: a tick
+        // meanwhile must not send the same message alongside this one.
+        run.steps.insert(run.step.clone(), state.clone());
+        run.run_at = Some(now + Duration::seconds(d.poll_after.max(POLL_FIRST)));
+        run = self
+            .commit(
+                run,
+                if first {
+                    "mission.run.step_started"
+                } else {
+                    "mission.run.step_retrying"
+                },
+                None,
+            )
+            .await?;
+        self.audit_delegation(
+            &run,
+            &state,
+            "a2a.delegation.sent",
+            json!({"send": d.sends}),
+        )
+        .await;
+        let mut parts = vec![json!({"text": spec["instructions"].as_str().unwrap_or_default()})];
+        if spec["send_input"].as_bool() == Some(true) && !run.input.prompt.is_empty() {
+            parts.push(json!({"text": run.input.prompt}));
+        }
+        let body = json!({
+            "message": {
+                "messageId": d.message_id,
+                "role": "ROLE_USER",
+                "parts": parts,
+                "metadata": {"skillId": d.skill_id},
+            },
+            "configuration": {
+                "acceptedOutputModes": ["text/plain"],
+                "returnImmediately": true,
+            },
+        });
+        match peers.call(peer, "/message:send", Some(body)).await {
+            Ok(answer) if answer["task"].is_object() => {
+                self.on_task(run, state, peer, peers, &answer["task"]).await
+            }
+            Ok(answer) if answer["message"].is_object() => {
+                // A direct answer ends the step: there is no remote task.
+                let parts = answer["message"]["parts"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                self.complete_delegate(run, state, evidence(&parts)).await
+            }
+            Ok(_) => {
+                self.fail_delegate(
+                    run,
+                    state,
+                    &format!("peer {} answered neither a task nor a message", peer.id),
+                )
+                .await
+            }
+            Err(CallError::Retry(why)) => self.later(run, state, &why).await,
+            Err(CallError::Fail(why)) => self.fail_delegate(run, state, &why).await,
+        }
+    }
+
+    /// What the peer says of its task.
+    async fn on_task(
+        &self,
+        run: Run,
+        mut state: Step,
+        peer: &Peer,
+        peers: &dyn Peers,
+        task: &Value,
+    ) -> Result<Run, Error> {
+        let mut d = state.delegation.clone().unwrap_or_default();
+        let id = task["id"].as_str().unwrap_or_default();
+        if !delegation::safe_remote_id(id) {
+            return self
+                .fail_delegate(
+                    run,
+                    state,
+                    &format!("peer {} gave an unusable task id", peer.id),
+                )
+                .await;
+        }
+        if !d.remote_task_id.is_empty() && d.remote_task_id != id {
+            return self
+                .fail_delegate(
+                    run,
+                    state,
+                    &format!("peer {} answered for another task", peer.id),
+                )
+                .await;
+        }
+        d.remote_task_id = id.into();
+        d.remote_context_id = delegation::clip(task["contextId"].as_str().unwrap_or_default(), 256);
+        let remote = task["status"]["state"].as_str().unwrap_or_default();
+        d.remote_state = delegation::clip(remote, 64);
+        state.delegation = Some(d);
+        let said = |task: &Value| {
+            let text = evidence(
+                task["status"]["message"]["parts"]
+                    .as_array()
+                    .map_or(&[][..], |p| p),
+            )
+            .text;
+            if text.is_empty() {
+                String::new()
+            } else {
+                format!(": {}", delegation::clip(text.trim(), 200))
+            }
+        };
+        match remote {
+            "TASK_STATE_COMPLETED" => {
+                self.complete_delegate(run, state, task_evidence(task))
+                    .await
+            }
+            "TASK_STATE_FAILED" | "TASK_STATE_REJECTED" | "TASK_STATE_CANCELED" => {
+                let what = match remote {
+                    "TASK_STATE_FAILED" => "failed",
+                    "TASK_STATE_REJECTED" => "rejected",
+                    _ => "cancelled",
+                };
+                let why = format!("peer {} {what} the task{}", peer.id, said(task));
+                self.fail_delegate(run, state, &why).await
+            }
+            "TASK_STATE_INPUT_REQUIRED" | "TASK_STATE_AUTH_REQUIRED" => {
+                self.request_cancel(
+                    run,
+                    state,
+                    peer,
+                    peers,
+                    "the peer asked for an interaction AgentUX does not support",
+                )
+                .await
+            }
+            _ => {
+                let first = state.status == "sending";
+                state.status = "waiting".into();
+                state.error.clear();
+                self.poll_later(run, state, first).await
+            }
+        }
+    }
+
+    /// Asks the peer to cancel its task, once, then reconciles.
+    async fn request_cancel(
+        &self,
+        mut run: Run,
+        mut state: Step,
+        peer: &Peer,
+        peers: &dyn Peers,
+        reason: &str,
+    ) -> Result<Run, Error> {
+        let now = Utc::now();
+        let mut d = state.delegation.clone().unwrap_or_default();
+        d.cancel_requested_at = Some(now);
+        d.cancel_reason = reason.into();
+        d.poll_after = POLL_FIRST;
+        state.delegation = Some(d.clone());
+        state.status = "cancel_pending".into();
+        run.steps.insert(run.step.clone(), state.clone());
+        run.run_at = Some(now + Duration::seconds(POLL_FIRST));
+        run = self.commit(run, "mission.run.checked", None).await?;
+        self.audit_delegation(&run, &state, "a2a.delegation.cancel_requested", json!({}))
+            .await;
+        let path = format!("/tasks/{}:cancel", d.remote_task_id);
+        match peers.call(peer, &path, Some(json!({}))).await {
+            Ok(task) => self.settle(run, state, &task).await,
+            Err(_) => Ok(run),
+        }
+    }
+
+    /// A cancel was asked for: has the remote task ended?
+    async fn reconcile(
+        &self,
+        run: Run,
+        state: Step,
+        peer: &Peer,
+        peers: &dyn Peers,
+    ) -> Result<Run, Error> {
+        let d = state.delegation.clone().unwrap_or_default();
+        let path = format!("/tasks/{}", d.remote_task_id);
+        match peers.call(peer, &path, None).await {
+            Ok(answer) => {
+                let task = if answer["task"].is_object() {
+                    answer["task"].clone()
+                } else {
+                    answer
+                };
+                self.settle(run, state, &task).await
+            }
+            Err(_) => self.settle(run, state, &Value::Null).await,
+        }
+    }
+
+    /// Ends a cancelled delegation if the peer confirms its task ended, or
+    /// once checking has gone on long enough; otherwise checks again later.
+    async fn settle(&self, mut run: Run, mut state: Step, task: &Value) -> Result<Run, Error> {
+        let now = Utc::now();
+        let mut d = state.delegation.clone().unwrap_or_default();
+        let remote = task["status"]["state"].as_str().unwrap_or_default();
+        let ended = matches!(
+            remote,
+            "TASK_STATE_COMPLETED"
+                | "TASK_STATE_FAILED"
+                | "TASK_STATE_REJECTED"
+                | "TASK_STATE_CANCELED"
+        );
+        if !remote.is_empty() {
+            d.remote_state = delegation::clip(remote, 64);
+        }
+        let expired = d
+            .cancel_requested_at
+            .is_some_and(|at| now > at + Duration::minutes(RECONCILE_MINUTES));
+        if !ended && !expired {
+            d.poll_after = (d.poll_after * 2).clamp(POLL_FIRST, POLL_MAX);
+            run.run_at = Some(now + Duration::seconds(d.poll_after));
+            state.delegation = Some(d);
+            run.steps.insert(run.step.clone(), state);
+            return self.commit(run, "mission.run.checked", None).await;
+        }
+        let mut why = d.cancel_reason.clone();
+        if !ended {
+            d.unresolved = true;
+            why.push_str("; the peer has not confirmed that its task ended");
+        }
+        state.delegation = Some(d.clone());
+        state.status = "failed".into();
+        state.error = why;
+        state.finished_at = Some(now);
+        run.steps.insert(run.step.clone(), state.clone());
+        run.run_at = None;
+        let run = self.commit(run, "mission.run.step_failed", None).await?;
+        self.audit_delegation(
+            &run,
+            &state,
+            if d.unresolved {
+                "a2a.delegation.unresolved"
+            } else {
+                "a2a.delegation.failed"
+            },
+            json!({}),
+        )
+        .await;
+        Ok(run)
+    }
+
+    /// Calls again later: the peer was not reached, or its task goes on.
+    async fn later(&self, run: Run, mut state: Step, why: &str) -> Result<Run, Error> {
+        state.error = delegation::clip(why, 300);
+        self.poll_later(run, state, false).await
+    }
+
+    async fn poll_later(&self, mut run: Run, mut state: Step, first: bool) -> Result<Run, Error> {
+        let now = Utc::now();
+        let mut d = state.delegation.clone().unwrap_or_default();
+        let wait = if first { POLL_FIRST } else { d.poll_after };
+        d.poll_after = (wait * 2).clamp(POLL_FIRST, POLL_MAX);
+        state.delegation = Some(d);
+        run.steps.insert(run.step.clone(), state);
+        run.status = RUNNING.into();
+        run.run_at = Some(now + Duration::seconds(wait));
+        self.commit(
+            run,
+            if first {
+                "mission.run.dispatched"
+            } else {
+                "mission.run.checked"
+            },
+            None,
+        )
+        .await
+    }
+
+    async fn complete_delegate(
+        &self,
+        mut run: Run,
+        mut state: Step,
+        evidence: Evidence,
+    ) -> Result<Run, Error> {
+        let mut d = state.delegation.clone().unwrap_or_default();
+        d.evidence = Some(evidence);
+        state.delegation = Some(d);
+        state.status = "done".into();
+        state.error.clear();
+        state.finished_at = Some(Utc::now());
+        run.steps.insert(run.step.clone(), state.clone());
+        run.run_at = None;
+        let run = self.commit(run, "mission.run.step_completed", None).await?;
+        self.audit_delegation(&run, &state, "a2a.delegation.completed", json!({}))
+            .await;
+        Ok(run)
+    }
+
+    async fn fail_delegate(&self, mut run: Run, mut state: Step, why: &str) -> Result<Run, Error> {
+        if state.kind.is_empty() {
+            state.kind = "delegate".into();
+            state.started_at = Some(Utc::now());
+        }
+        state.status = "failed".into();
+        state.error = delegation::clip(why, 300);
+        state.finished_at = Some(Utc::now());
+        run.steps.insert(run.step.clone(), state.clone());
+        run.run_at = None;
+        let run = self.commit(run, "mission.run.step_failed", None).await?;
+        if state.delegation.is_some() {
+            self.audit_delegation(&run, &state, "a2a.delegation.failed", json!({}))
+                .await;
+        }
+        Ok(run)
+    }
+
+    /// The audit trail's record of a delegation: ids only, never what was
+    /// sent or answered.
+    async fn audit_delegation(&self, run: &Run, state: &Step, event_type: &str, extra: Value) {
+        let d = state.delegation.clone().unwrap_or_default();
+        let mut data = json!({
+            "runId": run.run_id,
+            "missionId": run.mission_id,
+            "step": run.step,
+            "attempt": state.attempt,
+            "peerId": d.peer_id,
+            "skillId": d.skill_id,
+            "remoteTaskId": d.remote_task_id,
+        });
+        if let (Some(data), Some(extra)) = (data.as_object_mut(), extra.as_object()) {
+            data.extend(extra.clone());
+        }
+        let event_id = format!("audit-{}", crate::random_hex(12));
+        let event = office::Event {
+            event_id: event_id.clone(),
+            event_type: event_type.into(),
+            organization_id: run.organization_id.clone(),
+            node_id: "command.audit".into(),
+            run_id: run.run_id.clone(),
+            occurred_at: crate::now_rfc3339(),
+            correlation_id: run.run_id.clone(),
+            actor: Some(engine_actor()),
+            data: Some(data),
+            ..office::Event::default()
+        };
+        if let Err(e) = self.office.apply_event(event).await {
+            eprintln!(
+                "agentux-command: run {} {event_type}: the Office did not take it: {e}",
+                run.run_id
+            );
+        }
+    }
+
+    /// A run is being cancelled while its delegation is out: ask the peer
+    /// to cancel too, and keep checking after the run has ended.
+    async fn cancel_delegation(&self, run: &mut Run) {
+        let Some(state) = run.steps.get(&run.step).cloned() else {
+            return;
+        };
+        if state.kind != "delegate" || !matches!(state.status.as_str(), "sending" | "waiting") {
+            return;
+        }
+        let now = Utc::now();
+        let mut state = state;
+        let mut d = state.delegation.clone().unwrap_or_default();
+        if d.remote_task_id.is_empty() {
+            // Nothing the peer acknowledged: nothing to cancel there.
+            state.status = "failed".into();
+            state.error = "the run was cancelled".into();
+            state.finished_at = Some(now);
+            run.steps.insert(run.step.clone(), state);
+            run.run_at = None;
+            return;
+        }
+        d.cancel_requested_at = Some(now);
+        d.cancel_reason = "the run was cancelled".into();
+        d.poll_after = POLL_FIRST;
+        state.delegation = Some(d.clone());
+        state.status = "cancel_pending".into();
+        run.steps.insert(run.step.clone(), state.clone());
+        run.run_at = Some(now + Duration::seconds(POLL_FIRST));
+        self.audit_delegation(run, &state, "a2a.delegation.cancel_requested", json!({}))
+            .await;
+        let (Some((peers, _)), Ok(document)) = (self.peers.clone(), self.document(run).await)
+        else {
+            return;
+        };
+        if let Some(peer) = delegation::peer(&document, &d.peer_id) {
+            let path = format!("/tasks/{}:cancel", d.remote_task_id);
+            // Best effort: reconciliation goes on from the run's record.
+            let _ = peers.call(&peer, &path, Some(json!({}))).await;
+        }
+    }
+
+    /// Checks the cancelled runs whose delegation is not settled.
+    async fn reconcile_cancelled(&self) {
+        let Ok(runs) = self.store.reconciling().await else {
+            return;
+        };
+        let now = Utc::now();
+        for run in runs {
+            if run.run_at.is_some_and(|at| at > now) {
+                continue;
+            }
+            let state = run.steps.get(&run.step).cloned().unwrap_or_default();
+            let peer = match (&self.peers, self.document(&run).await) {
+                (Some(_), Ok(document)) => delegation::peer(
+                    &document,
+                    &state.delegation.clone().unwrap_or_default().peer_id,
+                ),
+                _ => None,
+            };
+            let result = match (state.status.as_str(), peer, self.peers.clone()) {
+                ("cancel_pending", Some(peer), Some((peers, _))) => {
+                    self.reconcile(run, state, &peer, peers.as_ref()).await
+                }
+                // Nothing this server can ask: it is reported unresolved
+                // when checking has gone on long enough.
+                _ => self.settle(run, state, &Value::Null).await,
+            };
+            if let Err(e) = result
+                && !matches!(e, Error::Conflict)
+            {
+                eprintln!("agentux-command: missions: {e}");
+            }
+        }
+    }
+}
+
+/// Whether a run's current step is a delegation the peer is working on.
+fn delegating(run: &Run) -> bool {
+    run.steps.get(&run.step).is_some_and(|s| {
+        s.kind == "delegate"
+            && matches!(s.status.as_str(), "sending" | "waiting" | "cancel_pending")
+    })
+}
+
+/// The text of `parts`, bounded, and what the other parts are.
+fn evidence(parts: &[Value]) -> Evidence {
+    let mut out = Evidence::default();
+    for part in parts {
+        if let Some(text) = part["text"].as_str() {
+            if !out.text.is_empty() {
+                out.text.push_str("\n\n");
+            }
+            out.text.push_str(text);
+        } else if out.other_parts.len() < 20 {
+            out.other_parts.push(json!({
+                "mediaType": delegation::clip(part["mediaType"].as_str().unwrap_or_default(), 100),
+                "filename": delegation::clip(part["filename"].as_str().unwrap_or_default(), 200),
+            }));
+        }
+    }
+    if out.text.len() > EVIDENCE_LIMIT {
+        out.text = delegation::clip(&out.text, EVIDENCE_LIMIT);
+        out.truncated = true;
+    }
+    out
+}
+
+/// A finished task's evidence: its artifacts, then its final message.
+fn task_evidence(task: &Value) -> Evidence {
+    let mut parts = Vec::new();
+    for artifact in task["artifacts"].as_array().into_iter().flatten() {
+        parts.extend(artifact["parts"].as_array().cloned().unwrap_or_default());
+    }
+    parts.extend(
+        task["status"]["message"]["parts"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default(),
+    );
+    evidence(&parts)
 }

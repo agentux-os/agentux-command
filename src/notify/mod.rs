@@ -25,6 +25,7 @@ use crate::office::Event;
 
 /// The events a route may name.
 pub const EVENTS: &[&str] = &[
+    "a2a.delegation.unresolved",
     "approval.requested",
     "mission.run.failed",
     "mission.run.step_failed",
@@ -522,6 +523,16 @@ pub fn notice_of(event: &Event, public_url: &str) -> Option<Notice> {
                 ],
             )
         }
+        "a2a.delegation.unresolved" => (
+            "External agent did not confirm a cancelled task ended".to_string(),
+            vec![
+                fact("Mission", text(&data, "missionId")),
+                fact("Run", &event.run_id),
+                fact("Step", text(&data, "step")),
+                fact("Peer", text(&data, "peerId")),
+                fact("Remote task", text(&data, "remoteTaskId")),
+            ],
+        ),
         "node.offline" => (
             "Node offline".to_string(),
             vec![

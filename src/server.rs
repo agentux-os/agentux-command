@@ -128,6 +128,8 @@ struct Inner {
     a2a: Option<a2a::Config>,
     /// A2A tasks and the runs they are.
     a2a_tasks: Arc<dyn a2a::Store>,
+    /// External agents `delegate` steps call, when outbound A2A is on.
+    peers: Option<(Arc<dyn crate::delegation::Peers>, crate::delegation::Config)>,
     /// The database, when Command keeps its state in one: event delivery
     /// reads its outbox.
     database: Option<deadpool_postgres::Pool>,
@@ -202,6 +204,7 @@ impl Handler {
                 catalog_decisions: tokio::sync::Mutex::new(()),
                 a2a: None,
                 a2a_tasks: Arc::new(a2a::Memory::default()),
+                peers: None,
                 database: None,
                 changed: tokio::sync::Notify::new(),
                 runs: Arc::new(missions::Memory::default()),
@@ -303,6 +306,17 @@ impl Handler {
     /// unless called: without it the routes do not exist.
     pub fn with_a2a(mut self, config: a2a::Config) -> Self {
         self.inner.a2a = Some(config);
+        self
+    }
+
+    /// Lets `delegate` steps call the external agents organizations
+    /// declare (agentux ADR 0029). Off unless called.
+    pub fn with_delegation(
+        mut self,
+        peers: Arc<dyn crate::delegation::Peers>,
+        config: crate::delegation::Config,
+    ) -> Self {
+        self.inner.peers = Some((peers, config));
         self
     }
 
@@ -987,11 +1001,15 @@ impl Inner {
 
     /// The mission engine over this server's stores.
     fn engine(&self) -> missions::Engine {
-        missions::Engine::new(
+        let engine = missions::Engine::new(
             self.runs.clone(),
             self.definitions.clone(),
             self.office.clone(),
-        )
+        );
+        match &self.peers {
+            Some((peers, config)) => engine.with_peers(peers.clone(), config.clone()),
+            None => engine,
+        }
     }
 
     /// Where nodes reach this server.
