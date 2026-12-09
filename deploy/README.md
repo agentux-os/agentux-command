@@ -43,7 +43,7 @@ For interactive web access, configure the canonical HTTPS
 `AGENTUX_COMMAND_PUBLIC_URL`, OIDC issuer, client, and role map in
 `command.env.example`. The published image includes the version-pinned Office
 and Console bundles and serves them at `/office/` and `/console/` on the same
-origin. Office 0.1.1 and Console 0.1.3 are pinned with their SHA-256 in the Command
+origin. Office 0.1.1 and Console 0.1.6 are pinned with their SHA-256 in the Command
 `Containerfile`.
 Each browser session is attributed to the signed-in operator and checked
 against that operator's organization capabilities; do not share a service
@@ -216,10 +216,8 @@ between two runs. If calls to it fail with a connection error while the kernel
 log shows drops, list its published ranges in `egress.conf` instead of its
 name.
 
-**Existing installations.** Before this bundle version the network had no
-fixed range. Stop the bundle and run `podman network rm agentux-command`; the
-network is recreated with its range when the units start again. Data is in
-volumes and is kept.
+**Existing installations** need their network recreated once when upgrading
+to 0.3.0 (see [Upgrades and rollback](#upgrades-and-rollback)).
 
 ### Backups
 
@@ -358,6 +356,26 @@ of the backup: revoke anything issued after it was taken.
 3. Command applies its migrations at startup. They are forward-only and
    additive; one that fails leaves the database as it was, and Command does
    not start. Check `/readyz` and `agentux-command check`.
+
+**Upgrading to 0.3.0.** The bundle network now has a fixed range and Command
+a fixed address (see [Egress](#egress)). Podman keeps an existing network as
+it is, so Command would not start on the old one. With the bundle stopped,
+remove the network once before starting 0.3.0. Its data is in volumes and is
+kept:
+
+```sh
+systemctl stop agentux-command agentux-command-nats agentux-command-object-store agentux-command-postgres
+podman network rm agentux-command
+systemctl daemon-reload
+systemctl start agentux-command-postgres agentux-command
+```
+
+0.3.0 applies migrations 011 to 020 at startup:
+- most add tables and columns;
+- 013 and 014 also fill node event cursors from what is already stored.
+
+None removes data. Take the backup in step 1 first: once migrated, the
+database is not meant for 0.2.1.
 
 **Rollback:** a migrated database may not suit the previous version. Stop
 Command, restore the backup from step 1, put the previous digest back and

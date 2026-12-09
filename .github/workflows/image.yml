@@ -57,9 +57,12 @@ jobs:
             exit 1
           fi
           podman run --rm --entrypoint curl "$IMAGE:build-${{ matrix.arch }}" --version > /dev/null
-          # AgentUX Office and the authenticated Command console are in the image.
-          podman run --rm --entrypoint sh "$IMAGE:build-${{ matrix.arch }}" -c \
-            'test -f "$AGENTUX_COMMAND_OFFICE_DIR/index.html" && test -f "$AGENTUX_COMMAND_OFFICE_DIR/editor.html" && test -f "$AGENTUX_COMMAND_OFFICE_DIR/schedules.html" && grep -qxF 0.1.1 "$AGENTUX_COMMAND_OFFICE_DIR/VERSION" && test -f "$AGENTUX_COMMAND_CONSOLE_DIR/index.html" && test -f "$AGENTUX_COMMAND_CONSOLE_DIR/schedules.js" && grep -qxF 0.1.3 "$AGENTUX_COMMAND_CONSOLE_DIR/VERSION"'
+          # AgentUX Office and the authenticated Command console are in the
+          # image, at the versions the Containerfile pins.
+          office=$(sed -n 's/^ARG AGENTUX_OFFICE_VERSION=//p' Containerfile)
+          console=$(sed -n 's/^ARG AGENTUX_CONSOLE_VERSION=//p' Containerfile)
+          podman run --rm -e OFFICE="$office" -e CONSOLE="$console" --entrypoint sh "$IMAGE:build-${{ matrix.arch }}" -c \
+            'test -f "$AGENTUX_COMMAND_OFFICE_DIR/index.html" && test -f "$AGENTUX_COMMAND_OFFICE_DIR/editor.html" && test -f "$AGENTUX_COMMAND_OFFICE_DIR/schedules.html" && grep -qxF "$OFFICE" "$AGENTUX_COMMAND_OFFICE_DIR/VERSION" && test -f "$AGENTUX_COMMAND_CONSOLE_DIR/index.html" && test -f "$AGENTUX_COMMAND_CONSOLE_DIR/schedules.js" && test -f "$AGENTUX_COMMAND_CONSOLE_DIR/catalog.js" && test -f "$AGENTUX_COMMAND_CONSOLE_DIR/intake.js" && grep -qxF "$CONSOLE" "$AGENTUX_COMMAND_CONSOLE_DIR/VERSION"'
 
       - name: Push by architecture
         if: github.event_name != 'pull_request'
