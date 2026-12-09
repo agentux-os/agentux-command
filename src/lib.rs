@@ -10,6 +10,7 @@ pub mod auth;
 pub mod catalogs;
 pub mod channel;
 pub mod definitions;
+pub mod delegation;
 pub mod enroll;
 pub mod metrics;
 pub mod missions;

@@ -2384,3 +2384,48 @@ async fn a2a_tasks_live_in_the_database_beside_their_runs() {
     assert_eq!(open.len(), 2);
     assert!(!open.contains(&"t2".to_string()));
 }
+
+#[tokio::test]
+async fn cancelled_runs_with_a_delegation_to_check_are_found_again_after_a_restart() {
+    use agentux_command::definitions::Actor;
+    use agentux_command::missions::{self, Run, Store as _};
+    let Some((_, pool, ..)) = store().await else {
+        return;
+    };
+    let runs = missions::Postgres::new(pool.clone());
+    let now = chrono::Utc::now();
+    let run = |id: &str, status: &str, run_at: Option<chrono::DateTime<chrono::Utc>>| Run {
+        run_id: id.into(),
+        organization_id: "acme".into(),
+        definition_version: 1,
+        mission_id: "triage".into(),
+        workflow_id: "triage-v1".into(),
+        status: status.into(),
+        step: "ask".into(),
+        input: missions::Input::default(),
+        schedule_id: None,
+        scheduled_for: None,
+        steps: Default::default(),
+        error: String::new(),
+        run_at,
+        created_by: Actor::of("oidc:ana"),
+        created_at: now,
+        updated_at: now,
+        revision: 1,
+    };
+    for r in [
+        run("pending-cancel", missions::CANCELLED, Some(now)),
+        run("settled", missions::CANCELLED, None),
+        run("live", missions::RUNNING, Some(now)),
+    ] {
+        assert!(runs.insert(&r).await.unwrap());
+    }
+    let found: Vec<String> = runs
+        .reconciling()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|r| r.run_id)
+        .collect();
+    assert_eq!(found, ["pending-cancel"]);
+}

@@ -79,8 +79,11 @@ pub fn problems(document: &Value) -> Vec<String> {
     let Some(section) = document.get("a2a") else {
         return Vec::new();
     };
-    let Some(list) = section.get("skills").and_then(Value::as_array) else {
-        return vec!["a2a.skills must be a list".into()];
+    let list = match section.get("skills") {
+        // Peers alone are checked by crate::delegation.
+        None => return Vec::new(),
+        Some(Value::Array(list)) => list,
+        Some(_) => return vec!["a2a.skills must be a list".into()],
     };
     let missions: HashSet<&str> = document["missions"]
         .as_array()
