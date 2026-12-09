@@ -139,7 +139,7 @@ struct Inner {
     /// Missions' runs.
     runs: Arc<dyn missions::Store>,
     schedules: Arc<dyn schedules::Store>,
-    sonar_reports: Arc<sonar_reports::Memory>,
+    sonar_reports: Arc<dyn sonar_reports::Store>,
     /// Process-local low-cardinality HTTP metrics.
     metrics: Arc<Metrics>,
     /// Dedicated scrape bearer token; absent means the endpoint is disabled.
@@ -236,6 +236,7 @@ impl Handler {
             .with_definitions(Arc::new(definitions::Postgres::new(pool.clone())))
             .with_catalogs(Arc::new(catalogs::Postgres::new(pool.clone())))
             .with_a2a_tasks(Arc::new(a2a::Postgres::new(pool.clone())))
+            .with_sonar_reports(Arc::new(sonar_reports::Postgres::new(pool.clone())))
             .with_runs(Arc::new(missions::Postgres::new(pool.clone())))
             .with_schedules(Arc::new(schedules::Postgres::new(pool.clone())))
             .with_stored_nodes(pool.clone())
@@ -320,6 +321,12 @@ impl Handler {
         config: crate::delegation::Config,
     ) -> Self {
         self.inner.peers = Some((peers, config));
+        self
+    }
+
+    /// Keeps Sonar reports and their unlocks in `store`.
+    pub fn with_sonar_reports(mut self, store: Arc<dyn sonar_reports::Store>) -> Self {
+        self.inner.sonar_reports = store;
         self
     }
 
@@ -4230,17 +4237,47 @@ async fn put_sonar_report(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if operator_in(&s, &headers, &org, auth::NODE_COMMAND)
-        .await
-        .is_err()
-        && let Err(denied) = operator_in(&s, &headers, &org, auth::ORGANIZATION_PUBLISH).await
-    {
-        return *denied;
+    let operator = match s.operator(&headers).await {
+        Ok(operator) => operator,
+        Err(denied) => return *denied,
+    };
+    if !operator.can(&org, auth::NODE_COMMAND) && !operator.can(&org, auth::ORGANIZATION_PUBLISH) {
+        return forbidden(auth::NODE_COMMAND, &org);
     }
     let Some(input) = parse::<sonar_reports::PublishReportInput>(&body, 4 << 20) else {
         return error(StatusCode::BAD_REQUEST, "invalid JSON");
     };
-    let record = s.sonar_reports.put(&org, &run, input);
+    // A report belongs to a mission run of the organization.
+    if let Err(e) = s.runs.get(&org, &run).await {
+        return mission_error(e);
+    }
+    let record = match s
+        .sonar_reports
+        .put(sonar_reports::SonarReportRecord::from_input(
+            &org, &run, input,
+        ))
+        .await
+    {
+        Ok(record) => record,
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sonar report store unavailable",
+            );
+        }
+    };
+    s.audit(
+        &org,
+        "sonar.report.published",
+        &operator,
+        json!({
+            "runId": run,
+            "digestSha256": record.digest_sha256,
+            "findingsCount": record.findings.len(),
+            "unlocked": record.unlocked,
+        }),
+    )
+    .await;
     reply(StatusCode::OK, record.teaser_view())
 }
 
@@ -4253,8 +4290,15 @@ async fn get_sonar_report(
     if let Err(denied) = operator_in(&s, &headers, &org, auth::ORGANIZATION_READ).await {
         return *denied;
     }
-    let Some(record) = s.sonar_reports.get(&org, &run) else {
-        return error(StatusCode::NOT_FOUND, "sonar report not found");
+    let record = match s.sonar_reports.get(&org, &run).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "sonar report not found"),
+        Err(_) => {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "sonar report store unavailable",
+            );
+        }
     };
     let mode = query.mode.as_deref().unwrap_or("teaser");
     match mode {
@@ -4283,19 +4327,52 @@ async fn unlock_sonar_report(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
-    if let Err(denied) = operator_in(&s, &headers, &org, auth::ORGANIZATION_PUBLISH).await {
-        return *denied;
-    }
+    let operator = match operator_in(&s, &headers, &org, auth::ORGANIZATION_PUBLISH).await {
+        Ok(operator) => operator,
+        Err(denied) => return *denied,
+    };
     let Some(payload) = parse::<UnlockSonarReportBody>(&body, 64 << 10) else {
         return error(StatusCode::BAD_REQUEST, "invalid JSON");
     };
     let unlock_ref = payload.unlock_ref.trim();
-    if unlock_ref.is_empty() {
-        return error(StatusCode::BAD_REQUEST, "unlockRef is required");
+    if unlock_ref.is_empty() || unlock_ref.len() > 256 {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "unlockRef is required, at most 256 bytes",
+        );
     }
-    let Some(record) = s.sonar_reports.unlock(&org, &run, unlock_ref.to_string()) else {
-        return error(StatusCode::NOT_FOUND, "sonar report not found");
+    let unavailable = || {
+        error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "sonar report store unavailable",
+        )
     };
+    let was_unlocked = match s.sonar_reports.get(&org, &run).await {
+        Ok(record) => record.is_some_and(|r| r.unlocked),
+        Err(_) => return unavailable(),
+    };
+    let record = match s
+        .sonar_reports
+        .unlock(&org, &run, unlock_ref.to_string())
+        .await
+    {
+        Ok(Some(record)) => record,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "sonar report not found"),
+        Err(_) => return unavailable(),
+    };
+    if !was_unlocked {
+        s.audit(
+            &org,
+            "sonar.report.unlocked",
+            &operator,
+            json!({
+                "runId": run,
+                "digestSha256": record.digest_sha256,
+                "unlockRef": record.unlock_ref,
+            }),
+        )
+        .await;
+    }
     reply(
         StatusCode::OK,
         json!({
