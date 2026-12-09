@@ -9,6 +9,13 @@
 //!
 //! `agentux-command check` verifies the database (after a restore): every
 //! organization's projection against its event log, and what it holds.
+//!
+//! `agentux-command sonar-unlock-token …` signs the token that unlocks a paid
+//! Sonar report, with the billing key, for when a payment is confirmed by
+//! hand. It needs no database:
+//!
+//!   agentux-command sonar-unlock-token --key billing.pem --organization acme \
+//!       --run run-1 --digest <digestSha256> --ref <payment reference>
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -22,8 +29,9 @@ async fn main() -> ExitCode {
         Some("token") => token(&args[1..]).await,
         Some("check") => check().await,
         Some("prune-events") => prune_events(&args[1..]).await,
+        Some("sonar-unlock-token") => sonar_unlock_token(&args[1..]),
         Some(other) => Err(format!(
-            "unknown command {other:?} (try: token issue, check, prune-events)"
+            "unknown command {other:?} (try: token issue, check, prune-events, sonar-unlock-token)"
         )),
         None => run().await,
     };
@@ -413,6 +421,41 @@ async fn prune_events(args: &[String]) -> Result<(), String> {
         "{}",
         serde_json::json!({"cutoff": cutoff, "dryRun": dry_run, "organizations": report})
     );
+    Ok(())
+}
+
+/// `sonar-unlock-token --key FILE --organization ORG --run RUN --digest HEX
+/// --ref REF [--minutes N]`: prints a signed unlock token.
+fn sonar_unlock_token(args: &[String]) -> Result<(), String> {
+    let usage = "usage: agentux-command sonar-unlock-token --key FILE --organization ORG --run RUN --digest HEX --ref REF [--minutes N]";
+    let (mut key, mut org, mut run, mut digest, mut reference) = (
+        None,
+        String::new(),
+        String::new(),
+        String::new(),
+        String::new(),
+    );
+    let mut minutes = 60;
+    let mut rest = args.iter();
+    while let Some(flag) = rest.next() {
+        let value = rest.next().ok_or(usage)?;
+        match flag.as_str() {
+            "--key" => key = Some(value.clone()),
+            "--organization" => org = value.clone(),
+            "--run" => run = value.clone(),
+            "--digest" => digest = value.clone(),
+            "--ref" => reference = value.clone(),
+            "--minutes" => minutes = value.parse().map_err(|_| usage)?,
+            _ => return Err(usage.into()),
+        }
+    }
+    let key = key.ok_or(usage)?;
+    let pem = std::fs::read_to_string(&key).map_err(|e| format!("{key}: {e}"))?;
+    let token = agentux_command::sonar_reports::sign_unlock_token(
+        &pem, &org, &run, &digest, &reference, minutes,
+    )?;
+    eprintln!("unlock token for {org} run {run}, payment {reference}, valid {minutes} minutes:");
+    println!("{token}");
     Ok(())
 }
 

@@ -285,6 +285,61 @@ impl UnlockKeys {
     }
 }
 
+/// An unlock token for `org`'s report on `run` with content `digest`, paid
+/// with `reference`, valid for `minutes` (at most a day), signed with the
+/// billing system's Ed25519 private key (`pem`, PKCS#8 as `openssl genpkey
+/// -algorithm ed25519` writes it). What `agentux-command sonar-unlock-token`
+/// prints, and what a billing system issues the same way.
+pub fn sign_unlock_token(
+    pem: &str,
+    org: &str,
+    run: &str,
+    digest: &str,
+    reference: &str,
+    minutes: i64,
+) -> Result<String, String> {
+    if !(1..=UNLOCK_TOKEN_MAX_LIFETIME_SECONDS / 60).contains(&minutes) {
+        return Err("an unlock token is valid for 1 minute to a day".into());
+    }
+    if org.is_empty() || run.is_empty() {
+        return Err("the organization and the run are required".into());
+    }
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("the digest is the report's digestSha256 (64 hex digits)".into());
+    }
+    let reference = reference.trim();
+    if reference.is_empty() || reference.len() > 256 {
+        return Err("the payment reference is required, at most 256 bytes".into());
+    }
+    let body: String = pem
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| *l != "-----BEGIN PRIVATE KEY-----")
+        .skip(1)
+        .take_while(|l| !l.starts_with("-----END"))
+        .collect();
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(body)
+        .ok()
+        .filter(|der| !der.is_empty())
+        .ok_or("the key is not a PEM private key (BEGIN PRIVATE KEY)")?;
+    let now = chrono::Utc::now().timestamp();
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(Algorithm::EdDSA),
+        &json!({
+            "aud": UNLOCK_AUDIENCE,
+            "org": org,
+            "run": run,
+            "digest": digest.to_ascii_lowercase(),
+            "ref": reference,
+            "iat": now,
+            "exp": now + minutes * 60,
+        }),
+        &jsonwebtoken::EncodingKey::from_ed_der(&der),
+    )
+    .map_err(|e| format!("cannot sign with this key (an Ed25519 private key?): {e}"))
+}
+
 pub type StoreResult<T> = std::result::Result<T, String>;
 
 /// Where reports and their unlocks are kept.
@@ -732,5 +787,36 @@ mod tests {
         assert!(UnlockKeys::parse("not base64!").is_err());
         assert!(UnlockKeys::parse("AAAA").is_err());
         assert!(UnlockKeys::parse(&format!("{BILLING_X}, {BILLING_X}=")).is_ok());
+    }
+
+    #[test]
+    fn signed_unlock_tokens_verify_with_the_public_key() {
+        let pem =
+            format!("-----BEGIN PRIVATE KEY-----\n{BILLING_KEY}\n-----END PRIVATE KEY-----\n");
+        let digest = "a".repeat(64);
+        let token = sign_unlock_token(&pem, "acme", "run-1", &digest, "pay_9", 30).unwrap();
+        let keys = UnlockKeys::parse(BILLING_X).unwrap();
+        assert_eq!(
+            keys.verify(&token, "acme", "run-1", &digest),
+            Ok("pay_9".into())
+        );
+        // Signed with another key, it does not verify.
+        let other =
+            format!("-----BEGIN PRIVATE KEY-----\n{OTHER_KEY}\n-----END PRIVATE KEY-----\n");
+        let token = sign_unlock_token(&other, "acme", "run-1", &digest, "pay_9", 30).unwrap();
+        assert!(keys.verify(&token, "acme", "run-1", &digest).is_err());
+
+        for (minutes, digest, reference, key) in [
+            (0, digest.as_str(), "pay", pem.as_str()),
+            (24 * 60 + 1, digest.as_str(), "pay", pem.as_str()),
+            (30, "abc", "pay", pem.as_str()),
+            (30, digest.as_str(), " ", pem.as_str()),
+            (30, digest.as_str(), "pay", "not a key"),
+        ] {
+            assert!(
+                sign_unlock_token(key, "acme", "run-1", digest, reference, minutes).is_err(),
+                "{minutes} {digest} {reference:?}"
+            );
+        }
     }
 }
