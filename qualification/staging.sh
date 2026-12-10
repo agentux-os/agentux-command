@@ -110,7 +110,9 @@ finish_mission() {
         fi
         sleep 1
     done
-    echo "mission run $id did not complete: $(head -c 800 <<<"$body")" >&2
+    # The run itself, not the last answer polled (the Office projection).
+    run_of "$id"
+    echo "mission run $id did not complete: $(jq -c '{status, step, error, runAt, revision, steps}' <<<"$body")" >&2
     return 1
 }
 
