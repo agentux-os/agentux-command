@@ -572,7 +572,9 @@ async fn a_missed_node_event_is_caught_by_asking_the_node() {
     due.run_at = Some(Utc::now() - chrono::Duration::seconds(1));
     due.revision += 1;
     w.runs.save(&due).await.unwrap();
-    *node.snapshot.lock().unwrap() = json!({"status": "running"});
+    // agentux-core answers run.snapshot with its runs.get detail.
+    *node.snapshot.lock().unwrap() =
+        json!({"run": {"id": "local-1", "status": "running"}, "attempts": [], "requests": []});
     assert_eq!(w.engine.tick(&node).await, 1);
     assert_eq!(
         w.runs.get("acme", &run.run_id).await.unwrap().step,
@@ -583,7 +585,8 @@ async fn a_missed_node_event_is_caught_by_asking_the_node() {
     due.run_at = Some(Utc::now() - chrono::Duration::seconds(1));
     due.revision += 1;
     w.runs.save(&due).await.unwrap();
-    *node.snapshot.lock().unwrap() = json!({"status": "done"});
+    *node.snapshot.lock().unwrap() =
+        json!({"run": {"id": "local-1", "status": "done"}, "attempts": [], "requests": []});
     w.engine.tick(&node).await;
     let run = w.runs.get("acme", &run.run_id).await.unwrap();
     assert_eq!(
@@ -591,6 +594,30 @@ async fn a_missed_node_event_is_caught_by_asking_the_node() {
         ("waiting", "review")
     );
     assert_eq!(node.sent("run.snapshot").len(), 2);
+}
+
+#[tokio::test]
+async fn a_missed_node_failure_is_caught_with_the_node_runs_error() {
+    let w = world().await;
+    let node = Scripted::online();
+    let run = w
+        .engine
+        .start("acme", input(), &ana(), &node)
+        .await
+        .unwrap();
+    let mut due = w.runs.get("acme", &run.run_id).await.unwrap();
+    due.run_at = Some(Utc::now() - chrono::Duration::seconds(1));
+    due.revision += 1;
+    w.runs.save(&due).await.unwrap();
+    *node.snapshot.lock().unwrap() = json!({
+        "run": {"id": "local-1", "status": "failed", "error": "the agent gave up"},
+        "attempts": [],
+        "requests": []
+    });
+    w.engine.tick(&node).await;
+    let run = w.runs.get("acme", &run.run_id).await.unwrap();
+    assert_eq!(run.steps["implement"].status, "failed");
+    assert_eq!(run.steps["implement"].error, "the agent gave up");
 }
 
 #[tokio::test]

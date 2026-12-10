@@ -841,12 +841,10 @@ impl Engine {
                 .command(&run.organization_id, &state.node_id, "run.snapshot", params)
                 .await
             {
-                Ok(snapshot) => match snapshot["status"].as_str() {
+                Ok(snapshot) => match snapshot_status(&snapshot) {
                     Some("done" | "completed") => self.finish_agent(run, "run.completed", "").await,
                     Some("failed" | "cancelled") => {
-                        let error = snapshot["error"]
-                            .as_str()
-                            .unwrap_or("the node's run failed");
+                        let error = snapshot_error(&snapshot).unwrap_or("the node's run failed");
                         self.finish_agent(run, "run.failed", error).await
                     }
                     _ => {
@@ -1370,6 +1368,22 @@ impl Engine {
         self.reconcile_cancelled().await;
         moved
     }
+}
+
+/// A node run's status in its `run.snapshot` answer: agentux-core answers
+/// with its `runs.get` detail, `{"run": {"status", ...}, "attempts", ...}`;
+/// a bare `{"status"}` is read too.
+fn snapshot_status(snapshot: &Value) -> Option<&str> {
+    snapshot["run"]["status"]
+        .as_str()
+        .or_else(|| snapshot["status"].as_str())
+}
+
+fn snapshot_error(snapshot: &Value) -> Option<&str> {
+    snapshot["run"]["error"]
+        .as_str()
+        .or_else(|| snapshot["error"].as_str())
+        .filter(|e| !e.is_empty())
 }
 
 /// The node's own id for a run it started: `run.start` answers
