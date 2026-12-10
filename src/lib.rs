@@ -12,6 +12,7 @@ pub mod channel;
 pub mod definitions;
 pub mod delegation;
 pub mod enroll;
+pub mod keys;
 pub mod metrics;
 pub mod missions;
 pub mod nodes;

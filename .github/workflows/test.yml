@@ -72,6 +72,11 @@ jobs:
         run: |
           sh -n deploy/scripts/egress.sh
           sh tests/egress-workflow.sh
+      - name: Validate the keys script
+        run: |
+          sh -n deploy/scripts/keys.sh
+          cargo build --locked --bin agentux-command-keys
+          sh tests/keys-workflow.sh
       - name: The Quadlet pins this version
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)

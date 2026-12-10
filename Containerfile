@@ -9,7 +9,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src src
 COPY migrations migrations
 RUN cargo build --release --locked --bins \
-    && install -m 0755 target/release/agentux-command target/release/agentux-command-storage-report /usr/local/bin/
+    && install -m 0755 target/release/agentux-command target/release/agentux-command-storage-report target/release/agentux-command-keys /usr/local/bin/
 
 FROM docker.io/library/debian:bookworm-slim
 # AgentUX Office, served at /office/ (agentux-apps release, checked).
@@ -38,7 +38,7 @@ RUN apt-get update \
     && tar -xzf "/tmp/${console}" -C /usr/share/agentux-command --no-same-owner \
     && mv /usr/share/agentux-command/agentux-console /usr/share/agentux-command/console \
     && rm -f "/tmp/${console}"
-COPY --from=build /usr/local/bin/agentux-command /usr/local/bin/agentux-command-storage-report /usr/local/bin/
+COPY --from=build /usr/local/bin/agentux-command /usr/local/bin/agentux-command-storage-report /usr/local/bin/agentux-command-keys /usr/local/bin/
 USER agentux
 ENV AGENTUX_COMMAND_ADDR=:8080 \
     AGENTUX_COMMAND_OFFICE_DIR=/usr/share/agentux-command/office \
