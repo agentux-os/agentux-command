@@ -41,7 +41,7 @@ impl Channels {
     pub fn new(secrets_dir: Option<PathBuf>) -> Self {
         Self {
             secrets_dir,
-            http: reqwest::Client::builder()
+            http: crate::tls::http()
                 .timeout(Duration::from_secs(15))
                 .redirect(reqwest::redirect::Policy::none())
                 .build()

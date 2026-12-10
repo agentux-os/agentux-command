@@ -39,6 +39,31 @@ The OS profile manager creates `/var/lib/agentux/command`. An operator then:
    loopback bind, and no configured public URL or OIDC provider; do not set
    these development options in a deployment.
 
+### TLS
+
+Nodes and browsers reach Command over HTTPS. Command can serve it itself, or
+sit behind a TLS terminator:
+
+- **Command serves HTTPS** when `AGENTUX_COMMAND_TLS_CERT_FILE` and
+  `AGENTUX_COMMAND_TLS_KEY_FILE` name a PEM certificate chain and key
+  (mounted read-only, for example with a Quadlet drop-in `Volume=`). It offers
+  the hybrid post-quantum key exchange **X25519MLKEM768** first, then X25519
+  and the NIST curves, and reads the files again when they change, so a
+  renewal (ACME, OpenBao `pki`, the organization's CA) needs no restart.
+- **Behind a terminator**, Command serves plain HTTP on the bundle's network.
+  Use one that offers X25519MLKEM768 (OpenSSL 3.5 or later, rustls with
+  `aws-lc-rs`, Go 1.24 or later), or the key exchange falls back to classical
+  only: traffic recorded today could be decrypted later with a quantum
+  computer.
+
+AgentUX nodes (from the agentux-core release with [agentux-core#157](https://github.com/agentux-os/agentux-core/pull/157)) offer X25519MLKEM768 first and
+trust the system's certificate authorities, so a certificate from the
+organization's own CA works once that CA is in the node's system store.
+Command's own outbound connections (A2A peers, the events webhook, OIDC,
+notification channels) offer it too, and trust the container's system store.
+
+The health check tries HTTPS, then HTTP, so it works either way.
+
 For interactive web access, configure the canonical HTTPS
 `AGENTUX_COMMAND_PUBLIC_URL`, OIDC issuer, client, and role map in
 `command.env.example`. The published image includes the version-pinned Office

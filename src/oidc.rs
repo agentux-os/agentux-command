@@ -184,7 +184,7 @@ impl Oidc {
                 return Err(Error::Config(format!("the {name} is required")));
             }
         }
-        let http = reqwest::Client::builder()
+        let http = crate::tls::http()
             .timeout(Duration::from_secs(15))
             .redirect(reqwest::redirect::Policy::none())
             .user_agent(concat!("agentux-command/", env!("CARGO_PKG_VERSION")))
