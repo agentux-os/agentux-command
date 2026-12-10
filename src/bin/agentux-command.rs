@@ -266,14 +266,46 @@ async fn run() -> Result<(), String> {
     )));
     eprintln!("agentux-command instance {}", handler.instance_id());
 
+    // HTTPS served by Command itself, with a post-quantum key exchange, when
+    // it is given a certificate; plain HTTP behind a TLS terminator otherwise.
+    let tls = match (
+        env("AGENTUX_COMMAND_TLS_CERT_FILE"),
+        env("AGENTUX_COMMAND_TLS_KEY_FILE"),
+    ) {
+        (cert, key) if cert.is_empty() && key.is_empty() => None,
+        (cert, key) if cert.is_empty() || key.is_empty() => {
+            return Err(
+                "AGENTUX_COMMAND_TLS_CERT_FILE and AGENTUX_COMMAND_TLS_KEY_FILE go together".into(),
+            );
+        }
+        (cert, key) => Some(Arc::new(agentux_command::tls::ReloadingCert::load(
+            cert, key,
+        )?)),
+    };
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|e| format!("listen on {address}: {e}"))?;
-    eprintln!("agentux-command listening on {address}");
-    axum::serve(listener, handler.router())
-        .with_graceful_shutdown(shutdown())
-        .await
-        .map_err(|e| e.to_string())
+    let router = handler.router();
+    match tls {
+        Some(cert) => {
+            eprintln!("agentux-command listening on {address} (HTTPS, X25519MLKEM768 preferred)");
+            let listener = agentux_command::tls::TlsListener::new(
+                listener,
+                agentux_command::tls::server_config(cert),
+            );
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown())
+                .await
+                .map_err(|e| e.to_string())
+        }
+        None => {
+            eprintln!("agentux-command listening on {address}");
+            axum::serve(listener, router)
+                .with_graceful_shutdown(shutdown())
+                .await
+                .map_err(|e| e.to_string())
+        }
+    }
 }
 
 fn validate_insecure_modes(

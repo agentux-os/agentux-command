@@ -22,11 +22,16 @@ futures-util = { version = "0.3", default-features = false, features = ["sink", 
 getrandom = "0.3"
 hex = "0.4"
 # E-mail notification channels (SMTP over TLS).
-lettre = { version = "0.11.25", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots", "hostname"] }
+lettre = { version = "0.11.25", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs", "hostname"] }
 # OIDC sign-in: ID token signatures, and the provider's endpoints.
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+# TLS comes from src/tls.rs (aws-lc-rs, post-quantum key exchange, the
+# system trust store): no ring.
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-no-provider"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+rustls-native-certs = "0.8"
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12", "logging"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 sha2 = "0.10"
@@ -45,6 +50,8 @@ agentux-harness = { git = "https://github.com/agentux-os/agentux-core", rev = "0
 agentux-store = { git = "https://github.com/agentux-os/agentux-core", rev = "0dddb6ef08fc5981462ed041ceaadb76deeaf5f8" }
 agentuxd = { git = "https://github.com/agentux-os/agentux-core", rev = "0dddb6ef08fc5981462ed041ceaadb76deeaf5f8" }
 tempfile = "3"
+# Test certificates for tests/tls.rs.
+rcgen = "0.14"
 # Contract tests against agentux-protocol's schemas (auxp::schemas).
 jsonschema = { version = "0.30", default-features = false }
 # A test OIDC provider's signing key.

@@ -21,7 +21,7 @@ PublishPort=8080:8080
 # Liveness: a Command that stops answering is restarted. Whether its
 # database answers is readiness (/readyz), for monitoring and proxies: a
 # database outage must not restart Command in a loop.
-HealthCmd=curl --fail --silent http://localhost:8080/livez
+HealthCmd=curl --fail --silent --insecure https://localhost:8080/livez || curl --fail --silent http://localhost:8080/livez
 HealthInterval=10s
 HealthTimeout=5s
 HealthRetries=5

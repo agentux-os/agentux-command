@@ -40,7 +40,7 @@ impl Webhook {
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(format!("events URL {url:?} is not http(s)"));
         }
-        let client = reqwest::Client::builder()
+        let client = crate::tls::http()
             .timeout(Duration::from_secs(10))
             .build()
             .map_err(|e| e.to_string())?;

@@ -428,7 +428,7 @@ impl Peers for Https {
         // A client of its own, pinned to the addresses just checked: no
         // pool, proxy or redirect can take the call anywhere else, and TLS
         // still checks the certificate against the registered host.
-        let client = reqwest::Client::builder()
+        let client = crate::tls::http()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
