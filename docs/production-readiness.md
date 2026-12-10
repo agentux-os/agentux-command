@@ -16,8 +16,9 @@ version and its evidence links when the profile changes.
 The initial target is **one host, one Command process, and one PostgreSQL
 instance**, deployed with the rootless Podman Quadlets in `deploy/`. The Command
 container and PostgreSQL volume are persistent across service restarts. The
-bundle also includes NATS and an object store for future capabilities; Command
-does not currently require either to serve requests or persist product state.
+bundle also includes NATS for future capabilities; Command does not currently
+require it to serve requests or persist product state. There is no object
+store: Command keeps nothing in object storage.
 This topology has a single host and database failure domain. It has no
 automatic failover and is not a highly available configuration.
 
