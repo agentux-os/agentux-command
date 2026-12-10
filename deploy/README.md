@@ -82,6 +82,37 @@ printf '%s' "$POSTGRES_PASSWORD" | podman secret create agentux-command-postgres
 
 Do not commit the resulting env file, secrets or generated Quadlet drop-ins.
 
+### Command's keys
+
+Command signs the commands it sends to nodes (agentux-protocol ADR 0022) and
+issues the nodes' client certificates (agentux ADR 0031) with keys made once,
+on this host, by `deploy/scripts/keys.sh`:
+
+```sh
+deploy/scripts/keys.sh init /root/agentux-command-keys.sealed.json
+```
+
+It creates a node CA (ECDSA P-256, ten years) and a command-signing key
+(Ed25519) inside Command's image, with no network, and keeps them as the
+Podman secrets `agentux-command-node-ca-key`,
+`agentux-command-node-ca-certificate` and `agentux-command-signing-key`. It
+writes a copy sealed with a passphrase (PBKDF2-SHA256, AES-256-GCM) before it
+creates any secret, and prints the trust anchor: the SHA-256 that `auxe2_`
+enrollment tokens carry.
+
+- Keep the sealed copy and its passphrase with the host's other secrets, not
+  with the database backups. Losing the keys means re-enrolling every node.
+- `keys.sh anchor` prints this host's trust anchor. `keys.sh check TOKEN`
+  says whether a token carries it: compare tokens with this host, never with
+  an anchor the Office displays.
+- `keys.sh export COPY` writes a new sealed copy. On a rebuilt host,
+  `keys.sh restore COPY` recreates the secrets from one; the anchor stays the
+  same, so enrolled nodes keep trusting Command.
+- `init` and `restore` refuse to run when any of the secrets exists.
+
+Command does not read these secrets yet; signed commands and node
+certificates arrive in later releases.
+
 ## Operations
 
 What follows was run as written: the restore drill in CI

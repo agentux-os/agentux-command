@@ -2606,6 +2606,8 @@ async fn redeem(State(s): AppState, body: Bytes) -> Response {
                 node_id: r.credential.node_id,
                 node_secret: r.secret,
                 approved: r.credential.approved,
+                // Filled once Command holds its keys (agentux-protocol ADR 0022).
+                trust: Default::default(),
             };
             reply(
                 StatusCode::OK,
@@ -2658,6 +2660,7 @@ impl ProvisionTemplate {
                 url: url.to_string(),
                 enrollment_token: token.to_string(),
                 node_name,
+                trust_anchor: None,
             }),
             policy: self.policy.clone(),
             preferences: self.preferences.clone(),
