@@ -7,7 +7,7 @@ bundle is a single-host deployment; its existence does not qualify availability
 or capacity.
 
 This directory contains the optional `command-server` profile bundle. It is
-container-only: PostgreSQL, NATS, MinIO and the Command service run
+container-only: PostgreSQL, NATS and the Command service run
 as rootless Podman Quadlets. No host RPM installation or mutable `/usr` change
 is required.
 
@@ -17,7 +17,7 @@ The OS profile manager creates `/var/lib/agentux/command`. An operator then:
 
 1. copies `config/command.env.example` to
    `/var/lib/agentux/command/command.env` and replaces every placeholder;
-2. creates the three Podman secrets named in the Quadlet files (the PostgreSQL
+2. creates the Podman secret named in the Quadlet files (the PostgreSQL
    password secret is shared with the Command service as `PGPASSWORD`);
 3. copies the Quadlet files (the `.container`, `.volume` and `.network`
    units) to `/etc/containers/systemd/`;
@@ -53,8 +53,6 @@ Example secret setup (values must come from an operator-managed secret store):
 
 ```sh
 printf '%s' "$POSTGRES_PASSWORD" | podman secret create agentux-command-postgres-password -
-printf '%s' "$MINIO_ROOT_USER" | podman secret create agentux-command-minio-root-user -
-printf '%s' "$MINIO_ROOT_PASSWORD" | podman secret create agentux-command-minio-root-password -
 ```
 
 Do not commit the resulting env file, secrets or generated Quadlet drop-ins.
@@ -75,12 +73,16 @@ database, restores it into a fresh one and checks they match.
 A database outage makes Command unready, not dead: it is not restarted in a
 loop, and it answers again once PostgreSQL is back. Command refuses to start
 if the database is unreachable or a migration fails (`journalctl -u
-agentux-command`). PostgreSQL, NATS and the object store have their own health
+agentux-command`). PostgreSQL and NATS have their own health
 commands (`podman healthcheck run <container>`).
 
-Command `Requires=` PostgreSQL only. NATS and the object store come with the
+Command `Requires=` PostgreSQL only. NATS comes with the
 bundle for what is next ([ADR 0020](https://github.com/agentux-os/agentux/blob/main/docs/adr/0020-command-workflows-without-temporal.md));
-Command keeps nothing in them today, and their failure does not stop it.
+Command keeps nothing in it today, and its failure does not stop it.
+
+There is no object store in the bundle: Command keeps nothing in object
+storage. S3 is optional, as one of the destinations for off-host backups
+(see [Backups](#backups)).
 
 ### Metrics and alerting
 
@@ -150,8 +152,8 @@ from the deployment's delivery and workflow objectives; no universal
 threshold is assumed. Compare database size with free space on the actual
 PostgreSQL volume using host metrics. The scrape remains useful when the
 optional event sink is not configured or unavailable: HTTP, database, outbox,
-mission, and node metrics are local to Command and PostgreSQL. NATS and the
-object store are not required for this scrape. Database query failures set
+mission, and node metrics are local to Command and PostgreSQL. NATS is not
+required for this scrape. Database query failures set
 `command_database_ready` to 0 while process and in-memory metrics continue.
 
 ### Egress
@@ -166,7 +168,7 @@ The Command container has a fixed address, `10.89.42.10` on the bundle's
 network `10.89.42.0/24`. `scripts/egress.sh` writes an nftables table,
 `inet agentux_command_egress`, that lets traffic from that address go to:
 - the replies of connections made to Command;
-- the bundle's own network (PostgreSQL, NATS, the object store);
+- the bundle's own network (PostgreSQL, NATS);
 - the addresses of the hosts in `AGENTUX_COMMAND_OIDC_ISSUER` and
   `AGENTUX_COMMAND_EVENTS_URL`;
 - the addresses of the external A2A peers in each organization's newest
@@ -241,8 +243,12 @@ rootless Command Podman containers (`agentux` in the examples).
    readable by `agentux` but not other users. Do not put credentials in shell
    history, unit files, or this repository. Start from
    [`config/command-backup.env.example`](config/command-backup.env.example).
-   Add the chosen backend's credentials there (for example, the S3 access
-   key variables). Keep the Restic password recovery key outside the backup
+   The destination is any Restic repository, on another machine than
+   Command's: a mounted disk or NAS (`/mnt/...`), SFTP (`sftp:`), a Restic
+   REST server (`rest:`), or object storage (`s3:` on AWS or any
+   S3-compatible server, `b2:`, `azure:`, `gs:`). S3 is not required. Add the
+   chosen backend's credentials there (for example, the S3 access key
+   variables). Keep the Restic password recovery key outside the backup
    destination.
 2. Enable lingering so the rootless user manager and timers run when the
    account is logged out, then initialize the repository as that account:
@@ -364,7 +370,7 @@ remove the network once before starting 0.3.0. Its data is in volumes and is
 kept:
 
 ```sh
-systemctl stop agentux-command agentux-command-nats agentux-command-object-store agentux-command-postgres
+systemctl stop agentux-command agentux-command-nats agentux-command-postgres
 podman network rm agentux-command
 systemctl daemon-reload
 systemctl start agentux-command-postgres agentux-command
@@ -388,6 +394,20 @@ reports (the README's Sonar reports section):
 **Upgrading to 0.4.1.** Nothing to do. AgentUX billing's public key is now
 built in, so paid reports unlock without `AGENTUX_COMMAND_SONAR_UNLOCK_KEYS`.
 A value set for 0.4.0 still applies, and replaces the built-in key.
+
+**Upgrading past 0.4.1.** The bundle no longer has an object store: Command
+never kept anything in it, and its image (`quay.io/minio/minio`) can no longer
+be pulled, so the service only restarted in a loop
+([#118](https://github.com/agentux-os/agentux-command/issues/118)). After
+installing the new bundle, remove what the old one left:
+
+```sh
+systemctl stop agentux-command-object-store
+rm /etc/containers/systemd/agentux-command/agentux-command-object-store.*
+systemctl daemon-reload
+podman volume rm agentux-command-object-store
+podman secret rm agentux-command-minio-root-user agentux-command-minio-root-password
+```
 
 **Rollback:** a migrated database may not suit the previous version. Stop
 Command, restore the backup from step 1, put the previous digest back and

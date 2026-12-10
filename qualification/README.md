@@ -22,8 +22,8 @@ Only the image line is changed, to the image under test, and the env file's
 path. systemd is not used: the generated `podman run` lines are started
 directly, so restarts and outages are injected by stopping and starting
 containers. The first operator token is issued with `agentux-command token
-issue`, as `deploy/README.md` says. NATS and the object store are not
-started: Command does not use them yet.
+issue`, as `deploy/README.md` says. NATS is not started: Command does not
+use it yet.
 
 **The node is a container, not a VM.** It is Fedora 44 with the released
 agentux-core RPM (`agentuxd`, `aux`, the gateway), installed after checking

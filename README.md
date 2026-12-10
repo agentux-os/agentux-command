@@ -41,7 +41,7 @@ That contract is defined in [AgentUX Protocol](https://github.com/agentux-os/age
   workflows: explicit state machines with a transactional outbox
   ([ADR 0020](https://github.com/agentux-os/agentux/blob/main/docs/adr/0020-command-workflows-without-temporal.md))
 - AUXP over HTTP and WebSocket for authenticated node enrollment, telemetry and remote commands
-- The deployment bundle also includes NATS and an object store for future integrations; the current Command service does not depend on them
+- The deployment bundle also includes NATS for future integrations; the current Command service does not depend on it. There is no object store: S3 is optional, as an off-host backup destination
 
 ## Implemented capabilities
 
