@@ -119,6 +119,11 @@ key) and names them in `AGENTUX_COMMAND_SIGNING_KEY_FILE` and
 - does not send a signed `commandId` again 24 hours after it first sent it:
   the operator route answers 409 and a mission step that the node never took
   fails. Command records when it first sent each one (migration 022);
+- sends its keys with `node.keys` each time such a node connects. A node
+  enrolled before Command had keys takes them on first use, unconfirmed:
+  confirm it on the node with `aux node trust <anchor>`, the anchor from
+  `keys.sh anchor`. The audit log (`node.keys.delivery`) records the anchor
+  each node answered with and whether it is confirmed;
 - issues `auxe2_` enrollment tokens carrying the trust anchor, refuses a
   token naming other keys, and returns the CA certificate and the signing key
   in the enrollment answer.
