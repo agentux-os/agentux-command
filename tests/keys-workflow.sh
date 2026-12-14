@@ -19,7 +19,13 @@ cat >"$work/bin/podman" <<'FAKE_PODMAN'
 set -eu
 case "$1 $2" in
     "secret exists") [ -f "$FAKE_SECRETS/$3" ] ;;
-    "secret create") [ ! -f "$FAKE_SECRETS/$3" ] || exit 1; cat >"$FAKE_SECRETS/$3" ;;
+    "secret create")
+        if [ "$3" = --replace ]; then
+            [ -f "$FAKE_SECRETS/$4" ] || exit 1; cat >"$FAKE_SECRETS/$4"
+        else
+            [ ! -f "$FAKE_SECRETS/$3" ] || exit 1; cat >"$FAKE_SECRETS/$3"
+        fi
+        ;;
     "secret inspect") eval "last=\${$#}"; cat "$FAKE_SECRETS/$last" ;;
     run*)
         shift
@@ -82,5 +88,32 @@ fi
 [ -z "$(ls "$FAKE_SECRETS")" ] || fail "a failed restore left secrets"
 [ "$(keys restore "$work/export.json" 2>/dev/null)" = "$anchor" ] || fail "restore changed the anchor"
 [ "$(keys anchor)" = "$anchor" ] || fail "the anchor after restore differs"
+
+# A rotation: a second key beside the first, then the second alone. The
+# CA stays, each step leaves a sealed copy, and the first copy restores the
+# keys of before.
+ca=$(cat "$FAKE_SECRETS/agentux-command-node-ca-key")
+first=$(cat "$FAKE_SECRETS/agentux-command-signing-key")
+if keys rotate finish "$work/none.json" 2>/dev/null; then fail "finished a rotation never begun"; fi
+during=$(keys rotate begin "$work/during.json" 2>/dev/null)
+[ "${#during}" -eq 64 ] && [ "$during" != "$anchor" ] || fail "begin printed no new anchor: $during"
+case "$(cat "$FAKE_SECRETS/agentux-command-signing-key")" in
+    "$first",*) ;;
+    *) fail "the current key must still sign during the rotation" ;;
+esac
+[ "$(keys anchor)" = "$during" ] || fail "the anchor during the rotation differs"
+if keys rotate begin "$work/twice.json" 2>/dev/null; then fail "began a rotation twice"; fi
+after=$(keys rotate finish "$work/after.json" 2>/dev/null)
+[ "$after" != "$during" ] && [ "$after" != "$anchor" ] || fail "finish kept an old anchor"
+second=$(cat "$FAKE_SECRETS/agentux-command-signing-key")
+case "$second" in
+    *,* | "$first") fail "finish must leave the next key alone" ;;
+esac
+[ "$(cat "$FAKE_SECRETS/agentux-command-node-ca-key")" = "$ca" ] || fail "a rotation changed the CA"
+for copy in during after; do
+    [ "$(stat -c %a "$work/$copy.json")" = 600 ] || fail "the $copy copy must be private"
+done
+rm -f "${FAKE_SECRETS:?}"/*
+[ "$(keys restore "$work/after.json" 2>/dev/null)" = "$after" ] || fail "the copy after the rotation restores another anchor"
 
 echo "keys workflow: ok"

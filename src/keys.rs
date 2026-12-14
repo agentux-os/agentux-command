@@ -43,6 +43,9 @@ pub struct Keys {
     pub ca_certificate: Vec<u8>,
     /// The command-signing Ed25519 key, PKCS#8 DER.
     pub signing_key: Vec<u8>,
+    /// During a rotation, the key that replaces it: published to nodes with
+    /// it, not used to sign until [`Self::finish_rotation`].
+    pub next_signing_key: Option<Vec<u8>>,
 }
 
 impl Keys {
@@ -80,9 +83,32 @@ impl Keys {
             ca_key: ca.serialize_der(),
             ca_certificate: certificate.der().to_vec(),
             signing_key: signing.as_ref().to_vec(),
+            next_signing_key: None,
         };
         keys.check()?;
         Ok(keys)
+    }
+
+    /// Starts a rotation of the signing key (agentux-protocol ADR 0022): a
+    /// new key that nodes are given beside the current one, which still
+    /// signs.
+    pub fn begin_rotation(&mut self) -> Result<(), String> {
+        if self.next_signing_key.is_some() {
+            return Err("a rotation is under way: finish it first".into());
+        }
+        let next = aws_lc_rs::signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+            .map_err(|e| format!("cannot create the signing key: {e}"))?;
+        self.next_signing_key = Some(next.as_ref().to_vec());
+        self.check()
+    }
+
+    /// Ends a rotation: the new key signs, and the old one is gone.
+    pub fn finish_rotation(&mut self) -> Result<(), String> {
+        self.signing_key = self
+            .next_signing_key
+            .take()
+            .ok_or("no rotation is under way")?;
+        self.check()
     }
 
     /// Checks the keys parse, and that the certificate holds the CA key.
@@ -97,6 +123,11 @@ impl Keys {
             return Err("CA_CERTIFICATE does not hold CA_KEY's public key".into());
         }
         self.signer()?;
+        if let Some(next) = &self.next_signing_key
+            && key_id_of(next)? == self.key_id()?
+        {
+            return Err("the next signing key is the current one".into());
+        }
         Ok(())
     }
 
@@ -111,12 +142,14 @@ impl Keys {
         Ed25519Signer::from_pkcs8(&self.key_id()?, &self.signing_key)
     }
 
-    /// What nodes trust: the CA certificate and the signing key.
+    /// What nodes trust: the CA certificate and the signing key, and during
+    /// a rotation the next one too.
     pub fn trust(&self) -> Result<TrustMaterial, String> {
-        Ok(TrustMaterial {
-            ca_certificates: vec![URL_SAFE_NO_PAD.encode(&self.ca_certificate)],
-            command_keys: vec![self.signer()?.public_key()],
-        })
+        trust_of(
+            &self.ca_certificate,
+            &self.signing_key,
+            self.next_signing_key.as_deref(),
+        )
     }
 
     /// The trust anchor `auxe2_` tokens carry.
@@ -150,7 +183,7 @@ impl Keys {
             "CA_KEY={}\nCA_CERTIFICATE={}\nSIGNING_KEY={}\n",
             STANDARD.encode(&self.ca_key),
             STANDARD.encode(&self.ca_certificate),
-            STANDARD.encode(&self.signing_key)
+            encode_signing(&self.signing_key, self.next_signing_key.as_deref())
         )
     }
 
@@ -165,22 +198,66 @@ impl Keys {
                 .iter()
                 .position(|(n, _)| *n == name)
                 .ok_or_else(|| format!("unknown key {name}"))?;
-            let bytes = STANDARD
-                .decode(value)
-                .map_err(|e| format!("{name} is not base64: {e}"))?;
-            found[slot] = Some(bytes);
+            found[slot] = Some(value.to_string());
         }
-        let [Some(ca_key), Some(ca_certificate), Some(signing_key)] = found else {
+        let [Some(ca_key), Some(ca_certificate), Some(signing)] = found else {
             return Err("expected CA_KEY, CA_CERTIFICATE and SIGNING_KEY".into());
         };
+        let decode = |name: &str, value: &str| {
+            STANDARD
+                .decode(value)
+                .map_err(|e| format!("{name} is not base64: {e}"))
+        };
+        let (signing_key, next_signing_key) = decode_signing(&signing)?;
         let keys = Self {
-            ca_key,
-            ca_certificate,
+            ca_key: decode("CA_KEY", &ca_key)?,
+            ca_certificate: decode("CA_CERTIFICATE", &ca_certificate)?,
             signing_key,
+            next_signing_key,
         };
         keys.check()?;
         Ok(keys)
     }
+}
+
+/// The signing key secret's text: the current key, then during a rotation
+/// a comma and the next one, each standard base64 of its PKCS#8.
+fn encode_signing(current: &[u8], next: Option<&[u8]>) -> String {
+    match next {
+        Some(next) => format!("{},{}", STANDARD.encode(current), STANDARD.encode(next)),
+        None => STANDARD.encode(current),
+    }
+}
+
+/// The keys in [`encode_signing`]'s text.
+fn decode_signing(text: &str) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
+    let decode = |value: &str| {
+        STANDARD
+            .decode(value.trim())
+            .map_err(|e| format!("SIGNING_KEY is not base64: {e}"))
+    };
+    match text.trim().split(',').collect::<Vec<_>>().as_slice() {
+        [current] => Ok((decode(current)?, None)),
+        [current, next] => Ok((decode(current)?, Some(decode(next)?))),
+        _ => Err("SIGNING_KEY holds one key, or two during a rotation".into()),
+    }
+}
+
+/// The trust material of a CA certificate and the signing keys.
+fn trust_of(
+    ca_certificate: &[u8],
+    current: &[u8],
+    next: Option<&[u8]>,
+) -> Result<TrustMaterial, String> {
+    let mut command_keys =
+        vec![Ed25519Signer::from_pkcs8(&key_id_of(current)?, current)?.public_key()];
+    if let Some(next) = next {
+        command_keys.push(Ed25519Signer::from_pkcs8(&key_id_of(next)?, next)?.public_key());
+    }
+    Ok(TrustMaterial {
+        ca_certificates: vec![URL_SAFE_NO_PAD.encode(ca_certificate)],
+        command_keys,
+    })
 }
 
 fn key_id_of(signing_key: &[u8]) -> Result<String, String> {
@@ -201,25 +278,20 @@ pub struct Signing {
 
 impl Signing {
     /// From the secrets' contents: standard base64 of the PKCS#8 signing key
-    /// and of the DER CA certificate.
+    /// (during a rotation, a comma and the next key) and of the DER CA
+    /// certificate. The first key signs; nodes are given both.
     pub fn from_secrets(signing_key: &str, ca_certificate: &str) -> Result<Self, String> {
-        let decode = |name: &str, value: &str| {
-            STANDARD
-                .decode(value.trim())
-                .map_err(|e| format!("the {name} is not base64: {e}"))
-        };
-        let signing_key = decode("signing key", signing_key)?;
-        let ca_certificate = decode("node CA certificate", ca_certificate)?;
+        let (signing_key, next) = decode_signing(signing_key)?;
+        let ca_certificate = STANDARD
+            .decode(ca_certificate.trim())
+            .map_err(|e| format!("the node CA certificate is not base64: {e}"))?;
         rustls::RootCertStore::empty()
             .add(rustls::pki_types::CertificateDer::from(
                 ca_certificate.clone(),
             ))
             .map_err(|e| format!("the node CA certificate is not a CA certificate: {e}"))?;
         let signer = Ed25519Signer::from_pkcs8(&key_id_of(&signing_key)?, &signing_key)?;
-        let trust = TrustMaterial {
-            ca_certificates: vec![URL_SAFE_NO_PAD.encode(&ca_certificate)],
-            command_keys: vec![signer.public_key()],
-        };
+        let trust = trust_of(&ca_certificate, &signing_key, next.as_deref())?;
         let anchor = trust.anchor()?;
         Ok(Self {
             signer,
@@ -366,6 +438,7 @@ mod tests {
             ca_key: two.ca_key.clone(),
             ca_certificate: one.ca_certificate.clone(),
             signing_key: one.signing_key.clone(),
+            next_signing_key: None,
         };
         assert!(mixed.check().is_err());
         assert!(Keys::from_lines("CA_KEY=AAAA\n").is_err());
@@ -407,6 +480,41 @@ mod tests {
         assert_eq!(signing.anchor(), keys.anchor().unwrap());
         assert!(Signing::from_secrets(&STANDARD.encode(&keys.signing_key), "AAAA").is_err());
         assert!(Signing::from_secrets("AAAA", &STANDARD.encode(&keys.ca_certificate)).is_err());
+    }
+
+    #[test]
+    fn a_rotation_publishes_the_next_key_then_retires_the_old_one() {
+        let mut keys = keys();
+        let before = keys.anchor().unwrap();
+        let old = keys.signer().unwrap().public_key();
+        assert!(keys.finish_rotation().is_err(), "none under way");
+
+        keys.begin_rotation().unwrap();
+        assert!(keys.begin_rotation().is_err(), "one at a time");
+        let during = keys.trust().unwrap();
+        assert_eq!(during.command_keys.len(), 2);
+        assert_eq!(during.command_keys[0], old, "the old key still signs");
+        assert_ne!(during.anchor().unwrap(), before);
+        // Through the lines, the sealed copy and the secrets alike.
+        let back = Keys::from_lines(&keys.to_lines()).unwrap();
+        assert_eq!(back.anchor().unwrap(), during.anchor().unwrap());
+        let signing = Signing::from_secrets(
+            &encode_signing(&keys.signing_key, keys.next_signing_key.as_deref()),
+            &STANDARD.encode(&keys.ca_certificate),
+        )
+        .unwrap();
+        assert_eq!(signing.trust(), &during);
+        assert_eq!(signing.signer().public_key(), old);
+
+        let new = during.command_keys[1].clone();
+        keys.finish_rotation().unwrap();
+        let after = keys.trust().unwrap();
+        assert_eq!(after.command_keys, vec![new]);
+        assert_eq!(keys.next_signing_key, None);
+        assert!(
+            Signing::from_secrets("AAAA,AAAA,AAAA", &STANDARD.encode(&keys.ca_certificate))
+                .is_err()
+        );
     }
 
     #[test]

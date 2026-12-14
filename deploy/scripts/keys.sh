@@ -8,6 +8,17 @@
 #   deploy/scripts/keys.sh check TOKEN     whether an enrollment token carries that anchor
 #   deploy/scripts/keys.sh export COPY     write a sealed copy of the keys to COPY
 #   deploy/scripts/keys.sh restore COPY    create the secrets from a sealed copy
+#   deploy/scripts/keys.sh rotate begin COPY
+#                                          add a next signing key, given to nodes beside
+#                                          the current one; write a sealed copy to COPY
+#   deploy/scripts/keys.sh rotate finish COPY
+#                                          sign with the next key and retire the old one;
+#                                          write a sealed copy to COPY
+#
+# After `rotate begin` and after `rotate finish`, restart Command so it
+# reads the new key. Finish only once every node has answered node.keys with
+# the new anchor (audit log, node.keys.delivery): a node that missed the
+# overlap can not verify the new key and has to be enrolled again.
 #
 # The cryptography runs in Command's image with no network
 # (agentux-command-keys); keys pass through pipes, never files. The sealed
@@ -53,6 +64,18 @@ refuse_existing() {
             die "the secret ${pair#*:} already exists; these keys are made once"
         fi
     done
+}
+
+# Writes a sealed copy of the NAME=base64 lines in $2 to $1, then replaces
+# the signing key secret with theirs.
+replace_signing_key() {
+    new_copy "$1"
+    if ! printf '%s\n' "$2" | keys seal >"$1"; then
+        rm -f "$1"
+        die "cannot seal the keys"
+    fi
+    printf '%s\n' "$2" | sed -n 's/^SIGNING_KEY=//p' | tr -d '\n' |
+        "$engine" secret create --replace agentux-command-signing-key - >/dev/null
 }
 
 # NAME=base64 lines on stdin become the Podman secrets.
@@ -144,8 +167,22 @@ case "$command" in
         echo "Restored the keys; trust anchor:" >&2
         printf '%s\n' "$lines" | keys anchor
         ;;
+    rotate)
+        step=${2:-}
+        copy=${3:?usage: keys.sh rotate begin|finish COPY}
+        case "$step" in
+            begin | finish) ;;
+            *) die "usage: keys.sh rotate begin|finish COPY" ;;
+        esac
+        ask_passphrase
+        lines=$(host_keys | keys "rotate-$step") || die "cannot $step the rotation"
+        replace_signing_key "$copy" "$lines"
+        echo "Sealed copy: $copy" >&2
+        echo "Restart Command (systemctl restart agentux-command) to use it. Trust anchor:" >&2
+        printf '%s\n' "$lines" | keys anchor
+        ;;
     *)
-        sed -n '2,23s/^# \{0,1\}//p' "$0" >&2
+        sed -n '2,35s/^# \{0,1\}//p' "$0" >&2
         exit 2
         ;;
 esac

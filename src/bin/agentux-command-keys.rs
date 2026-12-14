@@ -9,13 +9,14 @@
 //!   agentux-command-keys check-token TOKEN    whether TOKEN carries that anchor
 //!   agentux-command-keys seal                 the keys on stdin, sealed
 //!   agentux-command-keys unseal               a sealed copy on stdin, as lines
+//!   agentux-command-keys rotate-begin         the keys on stdin with a next signing key
+//!   agentux-command-keys rotate-finish        the keys on stdin with the next key signing
 
 use std::io::Read as _;
 
 use agentux_command::keys::{self, Keys};
 
-const USAGE: &str =
-    "usage: agentux-command-keys generate | anchor | check-token TOKEN | seal | unseal";
+const USAGE: &str = "usage: agentux-command-keys generate | anchor | check-token TOKEN | seal | unseal | rotate-begin | rotate-finish";
 
 fn main() {
     if let Err(e) = run() {
@@ -59,6 +60,16 @@ fn run() -> Result<(), String> {
             keys::seal(&Keys::from_lines(&stdin()?)?, &passphrase()?)?
         ),
         ["unseal"] => print!("{}", keys::unseal(&stdin()?, &passphrase()?)?.to_lines()),
+        ["rotate-begin"] => {
+            let mut keys = Keys::from_lines(&stdin()?)?;
+            keys.begin_rotation()?;
+            print!("{}", keys.to_lines());
+        }
+        ["rotate-finish"] => {
+            let mut keys = Keys::from_lines(&stdin()?)?;
+            keys.finish_rotation()?;
+            print!("{}", keys.to_lines());
+        }
         _ => return Err(USAGE.into()),
     }
     Ok(())
