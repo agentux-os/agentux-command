@@ -9,8 +9,10 @@ publish = false
 [dependencies]
 # AUXP, shared with agentux-core's node gateway and tested against the
 # protocol's schemas.
-auxp = { git = "https://github.com/agentux-os/agentux-protocol", rev = "efbd2391238543e5a8b998f0a2bc699da687e730" }
+auxp = { git = "https://github.com/agentux-os/agentux-protocol", rev = "b337cf3ab47895ff7f6840a12d8d1e5f312938c5" }
 async-trait = "0.1"
+# Command's own keys (src/keys.rs): Ed25519, PBKDF2 and AES-GCM.
+aws-lc-rs = "1.19"
 base64 = "0.22"
 axum = { version = "0.8", features = ["ws"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
@@ -25,6 +27,8 @@ hex = "0.4"
 lettre = { version = "0.11.25", default-features = false, features = ["builder", "smtp-transport", "tokio1", "tokio1-rustls", "aws-lc-rs", "rustls-native-certs", "hostname"] }
 # OIDC sign-in: ID token signatures, and the provider's endpoints.
 jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
+# The node CA certificate (src/keys.rs), with aws-lc-rs: no ring.
+rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1"
 # TLS comes from src/tls.rs (aws-lc-rs, post-quantum key exchange, the
 # system trust store): no ring.
@@ -50,8 +54,6 @@ agentux-harness = { git = "https://github.com/agentux-os/agentux-core", rev = "0
 agentux-store = { git = "https://github.com/agentux-os/agentux-core", rev = "0dddb6ef08fc5981462ed041ceaadb76deeaf5f8" }
 agentuxd = { git = "https://github.com/agentux-os/agentux-core", rev = "0dddb6ef08fc5981462ed041ceaadb76deeaf5f8" }
 tempfile = "3"
-# Test certificates for tests/tls.rs.
-rcgen = "0.14"
 # Contract tests against agentux-protocol's schemas (auxp::schemas).
 jsonschema = { version = "0.30", default-features = false }
 # A test OIDC provider's signing key.
