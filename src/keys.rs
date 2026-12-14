@@ -326,6 +326,141 @@ impl Signing {
     }
 }
 
+/// Command's node CA, with its key, to issue node certificates
+/// (agentux-protocol ADR 0023, agentux ADR 0031).
+pub struct NodeCa {
+    key: Vec<u8>,
+    certificate: Vec<u8>,
+}
+
+/// A certificate Command issued.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Issued {
+    /// DER.
+    pub der: Vec<u8>,
+    /// The serial number, lowercase hex.
+    pub serial: String,
+    pub not_before: chrono::DateTime<chrono::Utc>,
+    pub not_after: chrono::DateTime<chrono::Utc>,
+}
+
+/// How far before its issue a node certificate is valid, for nodes whose
+/// clock is a little behind.
+const BACKDATE: chrono::TimeDelta = chrono::TimeDelta::minutes(5);
+
+impl NodeCa {
+    /// From the secrets' contents: standard base64 of the PKCS#8 CA key and
+    /// of the DER CA certificate. Checks the certificate holds the key.
+    pub fn from_secrets(key: &str, certificate: &str) -> Result<Self, String> {
+        let decode = |name: &str, value: &str| {
+            STANDARD
+                .decode(value.trim())
+                .map_err(|e| format!("the node CA {name} is not base64: {e}"))
+        };
+        let ca = Self {
+            key: decode("key", key)?,
+            certificate: decode("certificate", certificate)?,
+        };
+        ca.issuer()?;
+        Ok(ca)
+    }
+
+    /// From the two files.
+    pub fn read(
+        key_file: &std::path::Path,
+        certificate_file: &std::path::Path,
+    ) -> Result<Self, String> {
+        let read = |path: &std::path::Path| {
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        Self::from_secrets(&read(key_file)?, &read(certificate_file)?)
+    }
+
+    /// The CA certificate, DER.
+    pub fn certificate(&self) -> &[u8] {
+        &self.certificate
+    }
+
+    fn issuer(&self) -> Result<rcgen::Issuer<'static, rcgen::KeyPair>, String> {
+        let key = rcgen::KeyPair::try_from(self.key.as_slice())
+            .map_err(|e| format!("the node CA key is not a PKCS#8 key: {e}"))?;
+        let point = key.public_key_raw().to_vec();
+        if !self.certificate.windows(point.len()).any(|w| w == point) {
+            return Err("the node CA certificate does not hold the node CA key".into());
+        }
+        rcgen::Issuer::from_ca_cert_der(
+            &rustls::pki_types::CertificateDer::from(self.certificate.clone()),
+            key,
+        )
+        .map_err(|e| format!("cannot use the node CA certificate: {e}"))
+    }
+
+    /// Issues a certificate to the key of `request` (a DER PKCS#10 request,
+    /// whose self-signature must verify, for an ECDSA P-256 or Ed25519
+    /// key), for `uri` only, valid for [`auxp::certificate::LIFETIME`]
+    /// from `now`. The request's subject and extensions are ignored.
+    pub fn issue(
+        &self,
+        request: &[u8],
+        uri: &str,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Result<Issued, String> {
+        let public_key = check_request(request)?;
+        let not_before = now - BACKDATE;
+        let not_after = now + chrono::TimeDelta::seconds(auxp::certificate::LIFETIME.as_secs());
+        let mut serial = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut serial)
+            .map_err(|_| "no randomness for the serial number")?;
+        serial[0] &= 0x7f;
+        let mut params = rcgen::CertificateParams::default();
+        params.distinguished_name = rcgen::DistinguishedName::new();
+        params.subject_alt_names = vec![rcgen::SanType::URI(
+            rcgen::string::Ia5String::try_from(uri.to_string())
+                .map_err(|e| format!("not a URI: {e}"))?,
+        )];
+        params.is_ca = rcgen::IsCa::ExplicitNoCa;
+        params.key_usages = vec![rcgen::KeyUsagePurpose::DigitalSignature];
+        params.extended_key_usages = vec![rcgen::ExtendedKeyUsagePurpose::ClientAuth];
+        params.serial_number = Some(rcgen::SerialNumber::from_slice(&serial));
+        params.not_before = to_offset(not_before)?;
+        params.not_after = to_offset(not_after)?;
+        params.use_authority_key_identifier_extension = true;
+        let certificate = rcgen::CertificateSigningRequestParams { params, public_key }
+            .signed_by(&self.issuer()?)
+            .map_err(|e| format!("cannot sign the certificate: {e}"))?;
+        Ok(Issued {
+            der: certificate.der().to_vec(),
+            serial: hex::encode(serial),
+            not_before: trim(not_before),
+            not_after: trim(not_after),
+        })
+    }
+}
+
+/// The public key of a certificate request Command accepts: it parses, its
+/// self-signature verifies, and it is an ECDSA P-256 or Ed25519 key.
+pub fn check_request(request: &[u8]) -> Result<rcgen::PublicKey, String> {
+    let parsed = rcgen::CertificateSigningRequestParams::from_der(
+        &rustls::pki_types::CertificateSigningRequestDer::from(request),
+    )
+    .map_err(|e| format!("the certificate request does not verify: {e}"))?;
+    let algorithm = parsed.public_key.algorithm();
+    if algorithm != &rcgen::PKCS_ED25519 && algorithm != &rcgen::PKCS_ECDSA_P256_SHA256 {
+        return Err("the certificate request must be for an ECDSA P-256 or Ed25519 key".into());
+    }
+    Ok(parsed.public_key)
+}
+
+/// Whole seconds: X.509 times have no fractions.
+fn trim(at: chrono::DateTime<chrono::Utc>) -> chrono::DateTime<chrono::Utc> {
+    chrono::DateTime::from_timestamp(at.timestamp(), 0).unwrap_or(at)
+}
+
+fn to_offset(at: chrono::DateTime<chrono::Utc>) -> Result<time::OffsetDateTime, String> {
+    time::OffsetDateTime::from_unix_timestamp(at.timestamp()).map_err(|e| e.to_string())
+}
+
 /// The sealed copy the operator keeps.
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -480,6 +615,95 @@ mod tests {
         assert_eq!(signing.anchor(), keys.anchor().unwrap());
         assert!(Signing::from_secrets(&STANDARD.encode(&keys.signing_key), "AAAA").is_err());
         assert!(Signing::from_secrets("AAAA", &STANDARD.encode(&keys.ca_certificate)).is_err());
+    }
+
+    /// A certificate request for a new key of `algorithm`.
+    pub(crate) fn request_for(algorithm: &'static rcgen::SignatureAlgorithm) -> Vec<u8> {
+        let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+        let mut params = rcgen::CertificateParams::new(vec!["ignored.example".into()]).unwrap();
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "someone else");
+        params.serialize_request(&key).unwrap().der().to_vec()
+    }
+
+    #[test]
+    fn the_node_ca_issues_a_client_certificate_for_the_node_uri_only() {
+        use x509_parser::prelude::*;
+        let keys = keys();
+        let ca = NodeCa::from_secrets(
+            &STANDARD.encode(&keys.ca_key),
+            &STANDARD.encode(&keys.ca_certificate),
+        )
+        .unwrap();
+        let uri = "agentux://cmd-0123456789abcdef/acme/node-01";
+        let now = chrono::Utc::now();
+        for algorithm in [&rcgen::PKCS_ED25519, &rcgen::PKCS_ECDSA_P256_SHA256] {
+            let issued = ca.issue(&request_for(algorithm), uri, now).unwrap();
+            let (_, certificate) = X509Certificate::from_der(&issued.der).unwrap();
+            let names: Vec<String> = certificate
+                .subject_alternative_name()
+                .unwrap()
+                .unwrap()
+                .value
+                .general_names
+                .iter()
+                .map(|n| format!("{n:?}"))
+                .collect();
+            assert_eq!(
+                names,
+                [format!("URI({uri:?})")],
+                "only the URI, not the request's"
+            );
+            assert!(
+                certificate.subject().iter().next().is_none(),
+                "no subject from the request"
+            );
+            let usage = certificate.extended_key_usage().unwrap().unwrap().value;
+            assert!(usage.client_auth && !usage.server_auth);
+            assert!(!certificate.is_ca());
+            assert_eq!(hex::encode(certificate.raw_serial()), issued.serial);
+            assert_eq!(
+                certificate.validity().not_after.timestamp(),
+                issued.not_after.timestamp()
+            );
+            assert_eq!(
+                (issued.not_after - issued.not_before).num_days(),
+                30,
+                "30 days and the backdating"
+            );
+            certificate
+                .verify_signature(Some(
+                    X509Certificate::from_der(&keys.ca_certificate)
+                        .unwrap()
+                        .1
+                        .public_key(),
+                ))
+                .unwrap();
+        }
+        // Another key type, a forged signature, and garbage are refused.
+        assert!(
+            ca.issue(&request_for(&rcgen::PKCS_ECDSA_P384_SHA384), uri, now)
+                .is_err()
+        );
+        let mut forged = request_for(&rcgen::PKCS_ED25519);
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        assert!(ca.issue(&forged, uri, now).is_err());
+        assert!(ca.issue(b"not a request", uri, now).is_err());
+        // The key must be the certificate's.
+        let other = keys_generate();
+        assert!(
+            NodeCa::from_secrets(
+                &STANDARD.encode(&other.ca_key),
+                &STANDARD.encode(&keys.ca_certificate)
+            )
+            .is_err()
+        );
+    }
+
+    fn keys_generate() -> Keys {
+        Keys::generate(chrono::Utc::now().date_naive()).unwrap()
     }
 
     #[test]

@@ -110,9 +110,10 @@ enrollment tokens carry.
   same, so enrolled nodes keep trusting Command.
 - `init` and `restore` refuse to run when any of the secrets exists.
 
-Command's Quadlet mounts the signing key and the CA certificate (not the CA
-key) and names them in `AGENTUX_COMMAND_SIGNING_KEY_FILE` and
-`AGENTUX_COMMAND_NODE_CA_CERTIFICATE_FILE`. With them, Command:
+Command's Quadlet mounts the three keys and names them in
+`AGENTUX_COMMAND_SIGNING_KEY_FILE`, `AGENTUX_COMMAND_NODE_CA_CERTIFICATE_FILE`
+and `AGENTUX_COMMAND_NODE_CA_KEY_FILE` (the last two issue node
+certificates, below). With the first two, Command:
 - signs every command to a node that negotiated `command.signatures.v1`, and
   signs a resend again; a node that did not negotiate it gets its commands as
   before;
@@ -135,7 +136,34 @@ each node's offset from its heartbeats: `GET /v1/nodes` shows
 limit, `beyond_limit`), and Command logs a node that leaves `ok`.
 
 Command logs the trust anchor at startup; check it against `keys.sh anchor`.
-Node certificates (mTLS) come in a later release.
+#### Node certificates (mTLS)
+
+With the CA key, Command issues each node a TLS client certificate
+(agentux ADR 0031, agentux-protocol ADR 0023):
+- **The certificate.** Its only identity is the URI
+  `agentux://<instance>/<organization>/<node>`, and it is valid for 30 days.
+- **Issuance.** A node that sends a certificate request with its
+  enrollment gets the certificate in the answer. One enrolled before asks
+  for it once with `node.certificate.renew`, authenticated with its bearer
+  credential.
+- **Renewal.** The node renews when a third of the lifetime is left, with a
+  new key each time. The audit log records each certificate
+  (`node.certificate.issued`).
+
+When Command serves TLS itself (`AGENTUX_COMMAND_TLS_CERT_FILE`), it asks
+every client for a certificate from the node CA, without requiring one:
+- **Nodes** present theirs, and Command accepts only each node's current
+  certificate. The previous one is still accepted for an hour after a
+  renewal, until the node connects with the new one. After that hour it
+  serves only to fetch the pending certificate again; any other request
+  with it is refused and audited (`node.certificate.refused`).
+- **Revocation** refuses a node's certificate at once.
+- **Enrolling a node id again** refuses the previous holder's certificate.
+- **Browsers and automation** present no certificate and sign in as before.
+- **Bearer credentials** keep working during the migration.
+
+Node traffic and `POST /v1/enroll` must reach Command's own TLS: a proxy
+that terminates TLS passes them through by SNI.
 
 #### Rotating the signing key
 

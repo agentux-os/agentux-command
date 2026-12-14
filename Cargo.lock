@@ -81,7 +81,7 @@ dependencies = [
  "agentux-store",
  "agentuxd",
  "async-trait",
- "auxp 0.1.0 (git+https://github.com/agentux-os/agentux-protocol?rev=911a24b51949ccf85b777d4ec5bd7454b966fc1b)",
+ "auxp 0.1.0 (git+https://github.com/agentux-os/agentux-protocol?rev=91f3a58eb30b4f5764ebb3bc9003a68b11563036)",
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
@@ -109,12 +109,14 @@ dependencies = [
  "sha2 0.10.9",
  "subtle",
  "tempfile",
+ "time",
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
  "tokio-tungstenite 0.27.0",
  "tower",
  "url",
+ "x509-parser",
 ]
 
 [[package]]
@@ -382,7 +384,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "auxp"
 version = "0.1.0"
-source = "git+https://github.com/agentux-os/agentux-protocol?rev=911a24b51949ccf85b777d4ec5bd7454b966fc1b#911a24b51949ccf85b777d4ec5bd7454b966fc1b"
+source = "git+https://github.com/agentux-os/agentux-protocol?rev=91f3a58eb30b4f5764ebb3bc9003a68b11563036#91f3a58eb30b4f5764ebb3bc9003a68b11563036"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",

@@ -8,6 +8,11 @@
 //!   ([`TlsListener`]) with the same key exchange, so nodes get it without a
 //!   proxy in between. The certificate is read again when its files change,
 //!   so a renewal (ACME, OpenBao) needs no restart.
+//! - **Node certificates** (agentux ADR 0031): with the node CA, Command
+//!   asks every client for a certificate from it without requiring one
+//!   ([`server_config_with_nodes`]). Nodes present theirs; browsers and
+//!   automation present none and authenticate as before. [`Peer`] hands the
+//!   verified certificate to the handlers.
 
 use std::io;
 use std::net::SocketAddr;
@@ -147,6 +152,65 @@ pub fn server_config(cert: Arc<ReloadingCert>) -> ServerConfig {
         .with_cert_resolver(cert);
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     config
+}
+
+/// [`server_config`] that also asks clients for a certificate from the node
+/// CA `node_ca` (DER) and verifies the one presented: chain, validity and
+/// the client-authentication usage. A client may present none. Which node a
+/// certificate stands for, and whether it is still its current one, the
+/// server decides.
+pub fn server_config_with_nodes(
+    cert: Arc<ReloadingCert>,
+    node_ca: &[u8],
+) -> Result<ServerConfig, String> {
+    let mut roots = RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(node_ca.to_vec()))
+        .map_err(|e| format!("the node CA certificate: {e}"))?;
+    let verifier =
+        rustls::server::WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider())
+            .allow_unauthenticated()
+            .build()
+            .map_err(|e| format!("cannot verify node certificates: {e}"))?;
+    let mut config = ServerConfig::builder_with_provider(provider())
+        .with_safe_default_protocol_versions()
+        .expect("the provider supports TLS 1.2 and 1.3")
+        .with_client_cert_verifier(verifier)
+        .with_cert_resolver(cert);
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    Ok(config)
+}
+
+/// Who is at the other end of a connection: its address and, over
+/// [`TlsListener`], the client certificate the handshake verified.
+/// Handlers read it as `ConnectInfo<Peer>`.
+#[derive(Debug, Clone)]
+pub struct Peer {
+    pub address: SocketAddr,
+    /// The verified client certificate, DER.
+    pub certificate: Option<Arc<Vec<u8>>>,
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
+        let (_, connection) = stream.io().get_ref();
+        Self {
+            address: *stream.remote_addr(),
+            certificate: connection
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .map(|certificate| Arc::new(certificate.to_vec())),
+        }
+    }
+}
+
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpListener>> for Peer {
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
+        Self {
+            address: *stream.remote_addr(),
+            certificate: None,
+        }
+    }
 }
 
 /// How long a client may take over its handshake.

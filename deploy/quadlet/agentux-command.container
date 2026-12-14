@@ -19,11 +19,14 @@ Environment=AGENTUX_COMMAND_DATABASE_URL=postgres://agentux@agentux-command-post
 Secret=agentux-command-postgres-password,type=env,target=PGPASSWORD
 # Command's keys, made once on the host by deploy/scripts/keys.sh init
 # (deploy/README.md, Command's keys): it signs commands to nodes with the
-# first and gives nodes the second to trust. The node CA key stays out.
+# signing key, gives nodes the CA certificate to trust, and issues node
+# certificates with the CA key.
 Secret=agentux-command-signing-key,type=mount,target=/run/secrets/agentux-command-signing-key,uid=10001,mode=0400
 Secret=agentux-command-node-ca-certificate,type=mount,target=/run/secrets/agentux-command-node-ca-certificate,uid=10001,mode=0444
+Secret=agentux-command-node-ca-key,type=mount,target=/run/secrets/agentux-command-node-ca-key,uid=10001,mode=0400
 Environment=AGENTUX_COMMAND_SIGNING_KEY_FILE=/run/secrets/agentux-command-signing-key
 Environment=AGENTUX_COMMAND_NODE_CA_CERTIFICATE_FILE=/run/secrets/agentux-command-node-ca-certificate
+Environment=AGENTUX_COMMAND_NODE_CA_KEY_FILE=/run/secrets/agentux-command-node-ca-key
 PublishPort=8080:8080
 # Liveness: a Command that stops answering is restarted. Whether its
 # database answers is readiness (/readyz), for monitoring and proxies: a
