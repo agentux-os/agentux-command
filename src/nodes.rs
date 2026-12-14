@@ -52,12 +52,45 @@ pub struct Node {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub pending_approvals: BTreeMap<String, Value>,
     pub last_sequence: i64,
+    /// The node's clock minus Command's, in seconds, from its latest
+    /// heartbeat's `occurredAt` against its arrival (agentux-protocol ADR
+    /// 0022): a node refuses signed commands once it is off by too much.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clock_offset_seconds: Option<i64>,
+    /// [`clock_status`] of that offset: `ok`, `near_limit` or
+    /// `beyond_limit`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub clock_status: String,
     /// Whether the node has its command connection open (set by the server).
     pub connected: bool,
     /// `online`, `degraded` or `offline`, from how long ago it was last
     /// heard from (set when listed).
     #[serde(skip_deserializing)]
     pub presence: String,
+}
+
+/// How far a node's clock may be behind Command's: a signed command's
+/// `occurredAt` more than the node's 60 s of skew ahead of the node's clock
+/// is refused as dated in the future.
+pub const CLOCK_BEHIND_LIMIT: i64 = 60;
+/// How far it may be ahead: a command expires 5 minutes after `occurredAt`,
+/// plus the node's 60 s of skew.
+pub const CLOCK_AHEAD_LIMIT: i64 = 360;
+
+/// Whether a node with this clock offset (its clock minus Command's)
+/// verifies signed commands: `ok`, `near_limit` (half the limit or more,
+/// time to fix its clock) or `beyond_limit` (it refuses them).
+pub fn clock_status(offset_seconds: i64) -> &'static str {
+    let limit = if offset_seconds < 0 {
+        CLOCK_BEHIND_LIMIT
+    } else {
+        CLOCK_AHEAD_LIMIT
+    };
+    match offset_seconds.abs() {
+        off if off >= limit => "beyond_limit",
+        off if off * 2 >= limit => "near_limit",
+        _ => "ok",
+    }
 }
 
 /// Chooses among an organization's online, connected nodes the one to run
@@ -311,6 +344,17 @@ impl Registry {
         }
         if !at.is_empty() {
             node.last_seen_at = at.into();
+            if let Ok(sent) = DateTime::parse_from_rfc3339(at) {
+                let offset = (sent.with_timezone(&Utc) - Utc::now()).num_seconds();
+                let status = clock_status(offset);
+                if status != "ok" && node.clock_status != status {
+                    eprintln!(
+                        "node {id}: its clock is {offset} s off Command's ({status}); signed commands need it within -{CLOCK_BEHIND_LIMIT} s to +{CLOCK_AHEAD_LIMIT} s"
+                    );
+                }
+                node.clock_offset_seconds = Some(offset);
+                node.clock_status = status.into();
+            }
         }
         self.stored(node);
     }
@@ -668,6 +712,37 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_heartbeat_tells_how_far_the_nodes_clock_is() {
+        assert_eq!(clock_status(0), "ok");
+        assert_eq!(clock_status(-29), "ok");
+        assert_eq!(clock_status(-30), "near_limit");
+        assert_eq!(clock_status(-60), "beyond_limit");
+        assert_eq!(clock_status(179), "ok");
+        assert_eq!(clock_status(180), "near_limit");
+        assert_eq!(clock_status(360), "beyond_limit");
+
+        let registry = Registry::new();
+        registry.hello(Node {
+            id: "node-1".into(),
+            organization_id: "org-1".into(),
+            ..Node::default()
+        });
+        let behind = (Utc::now() - chrono::Duration::seconds(90))
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        registry.heartbeat_with("node-1", "ready", None, &behind);
+        let node = registry.get("node-1").unwrap();
+        assert!(
+            node.clock_offset_seconds
+                .is_some_and(|o| (-92..=-89).contains(&o)),
+            "{:?}",
+            node.clock_offset_seconds
+        );
+        assert_eq!(node.clock_status, "beyond_limit");
+        let listed = serde_json::to_value(&node).unwrap();
+        assert_eq!(listed["clockStatus"], "beyond_limit");
+    }
 
     #[test]
     fn presence_follows_the_last_time_a_node_was_heard() {

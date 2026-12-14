@@ -128,6 +128,12 @@ key) and names them in `AGENTUX_COMMAND_SIGNING_KEY_FILE` and
   token naming other keys, and returns the CA certificate and the signing key
   in the enrollment answer.
 
+Nodes must keep time: a node whose clock is more than 60 seconds behind
+Command's, or 6 minutes ahead, refuses signed commands. Command estimates
+each node's offset from its heartbeats: `GET /v1/nodes` shows
+`clockOffsetSeconds` and `clockStatus` (`ok`, `near_limit` from half the
+limit, `beyond_limit`), and Command logs a node that leaves `ok`.
+
 Command logs the trust anchor at startup; check it against `keys.sh anchor`.
 Node certificates (mTLS) come in a later release.
 
