@@ -131,6 +131,31 @@ key) and names them in `AGENTUX_COMMAND_SIGNING_KEY_FILE` and
 Command logs the trust anchor at startup; check it against `keys.sh anchor`.
 Node certificates (mTLS) come in a later release.
 
+#### Rotating the signing key
+
+Rotate it when it may have leaked, or on a schedule, in two steps with an
+overlap. The CA does not change.
+
+1. `keys.sh rotate begin /root/agentux-command-keys-rotating.sealed.json`
+   adds a next key and replaces the signing key secret, after writing a
+   sealed copy. Restart Command (`systemctl restart agentux-command`). The
+   current key still signs. Nodes reconnect and receive both keys with
+   `node.keys`, and their confirmation carries over.
+2. Wait until every node has answered `node.keys` with the new anchor: the
+   anchor `keys.sh anchor` prints, in the `node.keys.delivery` audit events
+   with status `applied`. A node that is offline throughout the overlap does
+   not get the next key.
+3. `keys.sh rotate finish /root/agentux-command-keys-rotated.sealed.json`
+   makes the next key the only one, after writing a sealed copy. Restart
+   Command. Nodes receive the new key alone, signed by it, and drop the old
+   one.
+
+A node that missed step 2 refuses commands signed by the new key
+(`command_signature_invalid`). Enroll it again with a new `auxe2_` token.
+Each step's sealed copy replaces the previous ones: keep the newest, and
+destroy the older ones once the rotation is over. Enrollment tokens issued
+before a step carry the old anchor, so issue new ones.
+
 ## Operations
 
 What follows was run as written: the restore drill in CI
