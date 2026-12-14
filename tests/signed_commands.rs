@@ -216,6 +216,47 @@ async fn commands_to_nodes_that_negotiated_signatures_are_signed_and_resends_sig
         assert_eq!(delivery["data"]["status"], "applied", "{delivery}");
         assert_eq!(delivery["data"]["confirmed"], false);
     }
+
+    // A node refusing a signature is noted. The Office shows each node's
+    // trust and refusals.
+    let refused = send("node-1", "cmd-signed-2");
+    let sent = next_command(&mut node1).await;
+    node1
+        .send(Message::Text(
+            json!({"jsonrpc": "2.0", "id": sent["id"],
+                   "error": {"code": -32001, "message": auxp::signature::REASON_INVALID,
+                             "data": {"reason": auxp::signature::REASON_INVALID}}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+    refused.await.unwrap();
+    let (status, projection) = call(
+        &app,
+        "GET",
+        "/v1/office/projection?organizationId=acme",
+        "demo-leader",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{projection}");
+    let node = |id: &str| {
+        projection["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} in {projection}"))
+    };
+    let (one, two) = (node("node-1"), node("node-2"));
+    assert_eq!(one["commandTrust"]["status"], "applied", "{one}");
+    assert_eq!(one["commandTrust"]["confirmed"], false);
+    assert_eq!(one["commandTrust"]["trustAnchor"], trust.anchor().unwrap());
+    assert!(one["signatureRefusedAt"].is_string(), "{one}");
+    assert!(two.get("commandTrust").is_none(), "{two}");
+    assert!(two.get("signatureRefusedAt").is_none(), "{two}");
 }
 
 #[tokio::test]

@@ -61,6 +61,14 @@ pub struct Node {
     /// `beyond_limit`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub clock_status: String,
+    /// What the node answered the latest `node.keys` (agentux-protocol ADR
+    /// 0022): `status` (`applied`, `mismatch`, `refused`, `unreachable`),
+    /// the `trustAnchor` it uses and whether it is `confirmed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub command_trust: Option<Value>,
+    /// When the node last refused a command as `command_signature_invalid`.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub signature_refused_at: String,
     /// Whether the node has its command connection open (set by the server).
     pub connected: bool,
     /// `online`, `degraded` or `offline`, from how long ago it was last
@@ -268,6 +276,10 @@ impl Registry {
             node.runs = known.runs.clone();
             node.pending_approvals = known.pending_approvals.clone();
             node.last_sequence = known.last_sequence;
+            node.command_trust = known.command_trust.clone();
+            node.signature_refused_at = known.signature_refused_at.clone();
+            node.clock_offset_seconds = known.clock_offset_seconds;
+            node.clock_status = known.clock_status.clone();
         }
         node.status = "online".into();
         self.stored(&node);
@@ -283,6 +295,34 @@ impl Registry {
             .filter(|node| node.organization_id == organization_id)
         {
             node.applied_catalog = Some(applied);
+            let node = node.clone();
+            self.stored(&node);
+        }
+    }
+
+    /// Records what the node answered `node.keys`.
+    pub fn set_command_trust(&self, id: &str, organization_id: &str, trust: Value) {
+        self.update(id, organization_id, |node| node.command_trust = Some(trust));
+    }
+
+    /// Records that the node refused a command's signature at `at`.
+    pub fn signature_refused(&self, id: &str, at: &str) {
+        let organization_id = match self.get(id) {
+            Some(node) => node.organization_id,
+            None => return,
+        };
+        self.update(id, &organization_id, |node| {
+            node.signature_refused_at = at.into()
+        });
+    }
+
+    fn update(&self, id: &str, organization_id: &str, change: impl FnOnce(&mut Node)) {
+        let mut nodes = self.lock();
+        if let Some(node) = nodes
+            .get_mut(id)
+            .filter(|node| node.organization_id == organization_id)
+        {
+            change(node);
             let node = node.clone();
             self.stored(&node);
         }
@@ -712,6 +752,26 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_new_hello_keeps_what_command_learnt_of_the_nodes_trust() {
+        let registry = Registry::new();
+        let hello = || Node {
+            id: "node-1".into(),
+            organization_id: "org-1".into(),
+            ..Node::default()
+        };
+        registry.hello(hello());
+        let trust = json!({"status": "applied", "trustAnchor": "ab", "confirmed": false});
+        registry.set_command_trust("node-1", "other-org", json!({}));
+        assert_eq!(registry.get("node-1").unwrap().command_trust, None);
+        registry.set_command_trust("node-1", "org-1", trust.clone());
+        registry.signature_refused("node-1", "2026-12-14T00:00:00Z");
+        registry.hello(hello());
+        let node = registry.get("node-1").unwrap();
+        assert_eq!(node.command_trust, Some(trust));
+        assert_eq!(node.signature_refused_at, "2026-12-14T00:00:00Z");
+    }
 
     #[test]
     fn a_heartbeat_tells_how_far_the_nodes_clock_is() {

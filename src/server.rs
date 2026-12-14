@@ -766,9 +766,28 @@ impl Inner {
         params: Map<String, Value>,
     ) -> Result<crate::channel::Response, SendError> {
         let signing = self.signing_for(node_id);
-        self.hub
+        let answer = self
+            .hub
             .send_with(node_id, method, params, true, signing)
-            .await
+            .await;
+        self.note_refusal(node_id, &answer);
+        answer
+    }
+
+    /// Records a node refusing a command's signature, for the Office.
+    fn note_refusal(&self, node_id: &str, answer: &Result<crate::channel::Response, SendError>) {
+        let refused = answer.as_ref().is_ok_and(|answer| {
+            answer
+                .error
+                .as_ref()
+                .is_some_and(|e| e.message == auxp::signature::REASON_INVALID)
+        });
+        if refused {
+            self.registry.signature_refused(
+                node_id,
+                &Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            );
+        }
     }
 
     /// [`Self::command`] without remembering the answer
@@ -780,9 +799,12 @@ impl Inner {
         params: Map<String, Value>,
     ) -> Result<crate::channel::Response, SendError> {
         let signing = self.signing_for(node_id);
-        self.hub
+        let answer = self
+            .hub
             .send_with(node_id, method, params, false, signing)
-            .await
+            .await;
+        self.note_refusal(node_id, &answer);
+        answer
     }
 
     /// The operator behind a request: its service token, or a demo token
@@ -1852,6 +1874,19 @@ async fn deliver_node_keys(s: Arc<Inner>, organization_id: String, node_id: Stri
             data["status"] = json!("unreachable");
             data["error"] = json!("the node did not answer in time");
         }
+    }
+    if data["status"] != "unreachable" {
+        let mut trust = json!({"status": data["status"], "at": Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)});
+        for (from, to) in [
+            ("nodeTrustAnchor", "trustAnchor"),
+            ("confirmed", "confirmed"),
+        ] {
+            if !data[from].is_null() {
+                trust[to] = data[from].clone();
+            }
+        }
+        s.registry
+            .set_command_trust(&node_id, &organization_id, trust);
     }
     s.audit_as(
         &organization_id,
@@ -3142,6 +3177,16 @@ async fn projection(
                     });
                     if !n.last_seen_at.is_empty() {
                         node["lastHeartbeatAt"] = Value::String(n.last_seen_at);
+                    }
+                    if let Some(trust) = n.command_trust {
+                        node["commandTrust"] = trust;
+                    }
+                    if !n.signature_refused_at.is_empty() {
+                        node["signatureRefusedAt"] = Value::String(n.signature_refused_at);
+                    }
+                    if let Some(offset) = n.clock_offset_seconds {
+                        node["clockOffsetSeconds"] = json!(offset);
+                        node["clockStatus"] = Value::String(n.clock_status);
                     }
                     node.as_object().cloned()
                 })
