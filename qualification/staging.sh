@@ -337,13 +337,13 @@ cleanup
 trap - EXIT
 for f in "$work"/*.log; do
     [ -f "$f" ] || continue
-    sed -E 's/(auxs1_|auxn1_|auxe1_|auxo1_|axl_)[A-Za-z0-9_-]+/\1[redacted]/g' "$f" >"$results/logs/$(basename "$f")"
+    sed -E 's/(auxs1_|auxn1_|auxe1_|auxe2_|auxo1_|axl_)[A-Za-z0-9_-]+/\1[redacted]/g' "$f" >"$results/logs/$(basename "$f")"
 done
 leaked=""
 for secret in "$work/admin-token" "$work/postgres-password"; do
     if [ -s "$secret" ] && grep -rqF -f "$secret" "$results"; then leaked="$leaked $(basename "$secret")"; fi
 done
-if grep -rqE '(auxs1_|auxn1_|auxe1_|auxo1_|axl_)[A-Za-z0-9-]{8,}' "$results"; then leaked="$leaked token"; fi
+if grep -rqE '(auxs1_|auxn1_|auxe1_|auxe2_|auxo1_|axl_)[A-Za-z0-9-]{8,}' "$results"; then leaked="$leaked token"; fi
 rm -rf "$work"
 if [ -n "$leaked" ]; then
     rm -rf "$results/logs"

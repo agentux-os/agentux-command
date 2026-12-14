@@ -185,6 +185,30 @@ async fn run() -> Result<(), String> {
         Some(keys) => handler = handler.with_sonar_unlock_keys(keys),
         None => eprintln!("sonar report unlocking is off"),
     }
+    // Command's keys (agentux-protocol ADR 0022): both files or neither.
+    match (
+        env("AGENTUX_COMMAND_SIGNING_KEY_FILE"),
+        env("AGENTUX_COMMAND_NODE_CA_CERTIFICATE_FILE"),
+    ) {
+        (key, certificate) if key.is_empty() && certificate.is_empty() => {
+            eprintln!("no command-signing key: commands to nodes are not signed")
+        }
+        (key, certificate) if key.is_empty() || certificate.is_empty() => {
+            return Err(
+                "AGENTUX_COMMAND_SIGNING_KEY_FILE and AGENTUX_COMMAND_NODE_CA_CERTIFICATE_FILE go together"
+                    .into(),
+            );
+        }
+        (key, certificate) => {
+            let keys = agentux_command::keys::Signing::read(
+                std::path::Path::new(&key),
+                std::path::Path::new(&certificate),
+            )
+            .map_err(|e| format!("Command's keys: {e}"))?;
+            eprintln!("signing commands to nodes; trust anchor {}", keys.anchor());
+            handler = handler.with_command_keys(keys);
+        }
+    }
     if let Some(provider) = oidc_from_env(&public_url)? {
         eprintln!(
             "operators sign in with {}",

@@ -47,7 +47,18 @@ pub enum SendError {
     NoCommandId,
     /// The node went away before answering.
     Disconnected,
+    /// The command can not be signed (agentux-protocol ADR 0022): an
+    /// integer beyond what JCS keeps exact, or no timestamp.
+    Unsigned(String),
+    /// A signed command's commandId was first sent longer ago than
+    /// [`RESEND_WINDOW`]: it is not sent again.
+    ResendWindowClosed,
 }
+
+/// How long Command resends one commandId to a node that signs
+/// (agentux-protocol ADR 0022). Nodes keep their record of a commandId
+/// this long after its last `expiresAt`.
+pub const RESEND_WINDOW: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
 
 impl std::fmt::Display for SendError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -55,6 +66,10 @@ impl std::fmt::Display for SendError {
             SendError::NotConnected => "the node is not connected",
             SendError::NoCommandId => "a command needs a commandId",
             SendError::Disconnected => "the node disconnected before answering",
+            SendError::Unsigned(why) => return write!(f, "the command can not be signed: {why}"),
+            SendError::ResendWindowClosed => {
+                "the commandId was first sent more than 24 hours ago; use a new one"
+            }
         })
     }
 }
@@ -78,6 +93,8 @@ struct State {
     /// Answers by node and commandId: a command sent again gets the first
     /// answer without reaching the node twice.
     answers: HashMap<String, HashMap<String, Response>>,
+    /// When each signed commandId was first sent, by node.
+    first_sent: HashMap<String, HashMap<String, std::time::Instant>>,
 }
 
 /// The set of connected nodes.
@@ -89,6 +106,29 @@ pub struct Hub {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// `params` signed now: `occurredAt` is now, `expiresAt` the longest the
+/// protocol allows after it.
+fn sign(
+    signing: &crate::keys::Signing,
+    method: &str,
+    mut params: Map<String, Value>,
+) -> Result<Map<String, Value>, String> {
+    let now = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second())
+        .map_err(|e| e.to_string())?;
+    let expires_at = now
+        .checked_add(auxp::signature::MAX_VALIDITY)
+        .map_err(|e| e.to_string())?;
+    params.remove("signature");
+    params.remove("expiresAt");
+    params.insert("occurredAt".into(), Value::String(now.to_string()));
+    let mut message = json!({"method": method, "params": params});
+    auxp::signature::sign_command(&mut message, signing.signer(), expires_at)?;
+    match message["params"].take() {
+        Value::Object(params) => Ok(params),
+        _ => Err("params must be an object".into()),
+    }
 }
 
 impl Hub {
@@ -240,7 +280,7 @@ impl Hub {
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Response, SendError> {
-        self.send_with(node_id, method, params, true).await
+        self.send_with(node_id, method, params, true, None).await
     }
 
     /// Like [`Self::send`], for answers too large or too transient to keep
@@ -252,15 +292,21 @@ impl Hub {
         method: &str,
         params: Map<String, Value>,
     ) -> Result<Response, SendError> {
-        self.send_with(node_id, method, params, false).await
+        self.send_with(node_id, method, params, false, None).await
     }
 
-    async fn send_with(
+    /// [`Self::send`] or, with `remember` false, [`Self::send_uncached`].
+    /// With `signing`, for a node that negotiated `command.signatures.v1`,
+    /// every transmission is signed again with a fresh `occurredAt` and
+    /// `expiresAt`, and a commandId is not sent again after
+    /// [`RESEND_WINDOW`].
+    pub async fn send_with(
         &self,
         node_id: &str,
         method: &str,
-        params: Map<String, Value>,
+        mut params: Map<String, Value>,
         remember: bool,
+        signing: Option<&crate::keys::Signing>,
     ) -> Result<Response, SendError> {
         let command_id = params
             .get("commandId")
@@ -269,18 +315,33 @@ impl Hub {
             .ok_or(SendError::NoCommandId)?
             .to_string();
         let conn = {
-            let state = lock(&self.state);
+            let mut state = lock(&self.state);
             if remember
                 && let Some(answer) = state.answers.get(node_id).and_then(|a| a.get(&command_id))
             {
                 return Ok(answer.clone());
             }
-            state
+            let conn = state
                 .conns
                 .get(node_id)
                 .cloned()
-                .ok_or(SendError::NotConnected)?
+                .ok_or(SendError::NotConnected)?;
+            if signing.is_some() {
+                let now = std::time::Instant::now();
+                let sent = state.first_sent.entry(node_id.to_string()).or_default();
+                if sent.len() > 10_000 {
+                    sent.retain(|_, at| now.duration_since(*at) < RESEND_WINDOW);
+                }
+                let first = *sent.entry(command_id.clone()).or_insert(now);
+                if now.duration_since(first) >= RESEND_WINDOW {
+                    return Err(SendError::ResendWindowClosed);
+                }
+            }
+            conn
         };
+        if let Some(signing) = signing {
+            params = sign(signing, method, params).map_err(SendError::Unsigned)?;
+        }
 
         let (tx, rx) = oneshot::channel();
         lock(&conn.waiting).insert(command_id.clone(), tx);

@@ -60,9 +60,17 @@ const EVENT_REPLAY_CAPABILITY: &str = "node.event_replay.v1";
 /// Depends on [`EVENT_REPLAY_CAPABILITY`]: accepted only with it.
 const SNAPSHOT_CHECKPOINT_CAPABILITY: &str = "node.snapshot_checkpoint.v1";
 
-fn negotiate_node_capabilities(offered: &[String], durable_node_store: bool) -> Vec<String> {
+/// `signs`: Command holds its signing key (agentux-protocol ADR 0022), so
+/// it accepts `command.signatures.v1` from a node that offers it.
+fn negotiate_node_capabilities(
+    offered: &[String],
+    durable_node_store: bool,
+    signs: bool,
+) -> Vec<String> {
+    let signatures = [auxp::signature::CAPABILITY];
     let mut accepted: Vec<String> = SUPPORTED_NODE_CAPABILITIES
         .iter()
+        .chain(signatures.iter().filter(|_| signs))
         .filter(|supported| {
             let durable_only = **supported == EVENT_REPLAY_CAPABILITY
                 || **supported == SNAPSHOT_CHECKPOINT_CAPABILITY
@@ -143,6 +151,10 @@ struct Inner {
     /// The keys unlock tokens are verified against; without them nothing
     /// can be unlocked.
     sonar_unlock_keys: Option<sonar_reports::UnlockKeys>,
+    /// The command-signing key and the node CA certificate (agentux ADR
+    /// 0031, agentux-protocol ADR 0022). Without them Command signs nothing
+    /// and issues `auxe1_` tokens.
+    command_keys: Option<Arc<crate::keys::Signing>>,
     /// Process-local low-cardinality HTTP metrics.
     metrics: Arc<Metrics>,
     /// Dedicated scrape bearer token; absent means the endpoint is disabled.
@@ -216,6 +228,7 @@ impl Handler {
                 schedules: Arc::new(schedules::Memory::default()),
                 sonar_reports: Arc::new(sonar_reports::Memory::default()),
                 sonar_unlock_keys: None,
+                command_keys: None,
                 metrics: Arc::new(Metrics::default()),
                 metrics_token: None,
                 event_sink_configured: false,
@@ -331,6 +344,13 @@ impl Handler {
     /// Accepts unlock tokens signed with one of `keys`.
     pub fn with_sonar_unlock_keys(mut self, keys: sonar_reports::UnlockKeys) -> Self {
         self.inner.sonar_unlock_keys = Some(keys);
+        self
+    }
+
+    /// Signs commands to the nodes that negotiate `command.signatures.v1`,
+    /// and issues `auxe2_` tokens carrying the keys' trust anchor.
+    pub fn with_command_keys(mut self, keys: crate::keys::Signing) -> Self {
+        self.inner.command_keys = Some(Arc::new(keys));
         self
     }
 
@@ -724,6 +744,47 @@ enum Access {
 }
 
 impl Inner {
+    /// The signing key, when `node_id` negotiated `command.signatures.v1`.
+    fn signing_for(&self, node_id: &str) -> Option<&crate::keys::Signing> {
+        let keys = self.command_keys.as_deref()?;
+        self.registry
+            .get(node_id)
+            .filter(|node| {
+                node.accepted_capabilities
+                    .iter()
+                    .any(|c| c == auxp::signature::CAPABILITY)
+            })
+            .map(|_| keys)
+    }
+
+    /// Sends a command to a node, signed when the node negotiated it
+    /// ([`Hub::send`]).
+    async fn command(
+        &self,
+        node_id: &str,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> Result<crate::channel::Response, SendError> {
+        let signing = self.signing_for(node_id);
+        self.hub
+            .send_with(node_id, method, params, true, signing)
+            .await
+    }
+
+    /// [`Self::command`] without remembering the answer
+    /// ([`Hub::send_uncached`]).
+    async fn command_uncached(
+        &self,
+        node_id: &str,
+        method: &str,
+        params: Map<String, Value>,
+    ) -> Result<crate::channel::Response, SendError> {
+        let signing = self.signing_for(node_id);
+        self.hub
+            .send_with(node_id, method, params, false, signing)
+            .await
+    }
+
     /// The operator behind a request: its service token, or a demo token
     /// where those are accepted. `Err` is the 401 to answer.
     async fn operator(&self, headers: &HeaderMap) -> Result<Principal, Box<Response>> {
@@ -826,7 +887,11 @@ impl Inner {
                 id: p.node_id,
                 organization_id: p.organization_id,
                 accepted_capabilities: accepted_capabilities.unwrap_or_else(|| {
-                    negotiate_node_capabilities(&p.capabilities, self.database.is_some())
+                    negotiate_node_capabilities(
+                        &p.capabilities,
+                        self.database.is_some(),
+                        self.command_keys.is_some(),
+                    )
                 }),
                 capabilities: Some(p.capabilities),
                 agentux_version: p.agentux_version,
@@ -1422,7 +1487,7 @@ fn schedule_event_ack(state: Arc<Inner>, organization_id: String, node_id: Strin
         params.insert("throughSequence".into(), json!(through));
         if let Err(error) = tokio::time::timeout(
             Duration::from_secs(10),
-            state.hub.send(&node_id, "node.events.ack", params),
+            state.command(&node_id, "node.events.ack", params),
         )
         .await
         {
@@ -1543,7 +1608,7 @@ async fn deliver_catalog(s: Arc<Inner>, organization_id: String, node_id: String
     }
     let answer = tokio::time::timeout(
         COMMAND_TIMEOUT,
-        s.hub.send(&node_id, "catalog.apply", params),
+        s.command(&node_id, "catalog.apply", params),
     )
     .await;
     let (status, conflicts, failure) = match &answer {
@@ -1804,7 +1869,7 @@ async fn resume_once(state: &Arc<Inner>, organization_id: &str, node_id: &str) -
     params.insert("lastAcknowledgedSequence".into(), json!(cursor));
     let response = tokio::time::timeout(
         Duration::from_secs(30),
-        state.hub.send(node_id, "node.resume", params),
+        state.command(node_id, "node.resume", params),
     )
     .await;
     let response = match response {
@@ -1918,7 +1983,7 @@ async fn recover_node_checkpoint(
         for _ in 0..SNAPSHOT_PAGE_ATTEMPTS {
             match tokio::time::timeout(
                 SNAPSHOT_PAGE_TIMEOUT,
-                state.hub.send(node_id, "node.snapshot", params.clone()),
+                state.command(node_id, "node.snapshot", params.clone()),
             )
             .await
             {
@@ -2129,7 +2194,7 @@ async fn send_checkpoint_ack(
     params.insert("checkpointId".into(), json!(pending.checkpoint_id));
     match tokio::time::timeout(
         Duration::from_secs(10),
-        state.hub.send(node_id, "node.events.ack", params),
+        state.command(node_id, "node.events.ack", params),
     )
     .await
     {
@@ -2210,7 +2275,7 @@ async fn recover_node_run_snapshots(state: Arc<Inner>, organization_id: String, 
         params.insert("runId".into(), json!(run_id));
         let response = tokio::time::timeout(
             Duration::from_secs(30),
-            state.hub.send(&node_id, "run.snapshot", params),
+            state.command(&node_id, "run.snapshot", params),
         )
         .await;
         let Ok(Ok(response)) = response else {
@@ -2291,6 +2356,7 @@ async fn message(State(s): AppState, headers: HeaderMap, body: Bytes) -> Respons
                 accepted_capabilities = Some(negotiate_node_capabilities(
                     &p.capabilities,
                     s.database.is_some(),
+                    s.command_keys.is_some(),
                 ));
             }
             if message.method == "node.hello" {
@@ -2536,14 +2602,24 @@ async fn command(
     ] {
         params.insert(key.into(), Value::String(value));
     }
+    // A caller may repeat a commandId: a signed one only within the resend
+    // window, across restarts too (agentux-protocol ADR 0022).
+    if let Some(pool) = &s.database
+        && s.signing_for(&node_id).is_some()
+        && let Err(response) = within_resend_window(pool, &org, &node_id, &command_id).await
+    {
+        return *response;
+    }
     let answer = tokio::time::timeout(
         COMMAND_TIMEOUT,
-        s.hub.send(&node_id, &request.method, params),
+        s.command(&node_id, &request.method, params),
     )
     .await;
     let outcome = match &answer {
         Err(_) => "timeout",
         Ok(Err(SendError::NotConnected)) => "unreachable",
+        Ok(Err(SendError::ResendWindowClosed)) => "resend_window_closed",
+        Ok(Err(SendError::Unsigned(_))) => "unsigned",
         Ok(Err(_)) => "disconnected",
         Ok(Ok(a)) if a.error.is_some() => "refused",
         Ok(Ok(_)) => "ok",
@@ -2563,6 +2639,14 @@ async fn command(
         Ok(Err(SendError::NotConnected)) => reply(
             StatusCode::SERVICE_UNAVAILABLE,
             json!({"error": "the node is not connected", "commandId": command_id}),
+        ),
+        Ok(Err(e @ SendError::ResendWindowClosed)) => reply(
+            StatusCode::CONFLICT,
+            json!({"error": e.to_string(), "commandId": command_id}),
+        ),
+        Ok(Err(e @ SendError::Unsigned(_))) => reply(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            json!({"error": e.to_string(), "commandId": command_id}),
         ),
         Ok(Err(e)) => reply(
             StatusCode::GATEWAY_TIMEOUT,
@@ -2586,6 +2670,50 @@ async fn command(
     }
 }
 
+/// Records when a signed commandId was first sent to a node, and refuses it
+/// once [`crate::channel::RESEND_WINDOW`] has passed since then.
+async fn within_resend_window(
+    pool: &deadpool_postgres::Pool,
+    organization_id: &str,
+    node_id: &str,
+    command_id: &str,
+) -> Result<(), Box<Response>> {
+    let unavailable = |_| {
+        Box::new(error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the record of sent commands is unavailable",
+        ))
+    };
+    let client = pool.get().await.map_err(|e| unavailable(e.to_string()))?;
+    let row = client
+        .query_one(
+            "INSERT INTO node_command_first_sent (organization_id, node_id, command_id, first_sent_at)
+             VALUES ($1, $2, $3, now())
+             ON CONFLICT (organization_id, node_id, command_id)
+             DO UPDATE SET command_id = EXCLUDED.command_id
+             RETURNING first_sent_at",
+            &[&organization_id, &node_id, &command_id],
+        )
+        .await
+        .map_err(|e| unavailable(e.to_string()))?;
+    let first_sent_at: chrono::DateTime<Utc> = row.get(0);
+    // Old rows go now and then; a failure here changes nothing.
+    let _ = client
+        .execute(
+            "DELETE FROM node_command_first_sent WHERE first_sent_at < now() - interval '90 days'",
+            &[],
+        )
+        .await;
+    let window = chrono::Duration::from_std(crate::channel::RESEND_WINDOW).unwrap_or_default();
+    if Utc::now() - first_sent_at >= window {
+        return Err(Box::new(reply(
+            StatusCode::CONFLICT,
+            json!({"error": SendError::ResendWindowClosed.to_string(), "commandId": command_id}),
+        )));
+    }
+    Ok(())
+}
+
 /// Trades an enrollment token for the node's credential.
 async fn redeem(State(s): AppState, body: Bytes) -> Response {
     // The protocol's redemption: nodeName and hostname may be null.
@@ -2594,6 +2722,17 @@ async fn redeem(State(s): AppState, body: Bytes) -> Response {
     };
     let node_name = request.node_name.unwrap_or_default();
     let hostname = request.hostname.unwrap_or_default();
+    // An auxe2_ token names the keys the node will trust: only these
+    // (agentux-protocol ADR 0022). Refused like an expired token, before it
+    // is used.
+    if let Some(carried) = enrollment::token_trust_anchor(request.token.trim())
+        && s.command_keys.as_deref().map(|keys| keys.anchor()) != Some(carried)
+    {
+        return error(
+            StatusCode::UNAUTHORIZED,
+            "the token carries a trust anchor this Command does not hold; issue a new token",
+        );
+    }
     match s
         .enroll
         .redeem(&request.token, &node_name, &hostname, Utc::now())
@@ -2606,8 +2745,13 @@ async fn redeem(State(s): AppState, body: Bytes) -> Response {
                 node_id: r.credential.node_id,
                 node_secret: r.secret,
                 approved: r.credential.approved,
-                // Filled once Command holds its keys (agentux-protocol ADR 0022).
-                trust: Default::default(),
+                // What the node trusts from now on; it checks an auxe2_
+                // token's anchor against it (agentux-protocol ADR 0022).
+                trust: s
+                    .command_keys
+                    .as_deref()
+                    .map(|keys| keys.trust().clone())
+                    .unwrap_or_default(),
             };
             reply(
                 StatusCode::OK,
@@ -2683,6 +2827,11 @@ struct TokensRequest {
     require_approval: bool,
     /// With it, each token comes with a ready provision file.
     provision: Option<ProvisionTemplate>,
+    /// 2: `auxe2_` tokens carrying the trust anchor of Command's keys
+    /// (agentux-protocol ADR 0022), for nodes whose Core reads them.
+    /// Otherwise `auxe1_`, which every node reads.
+    #[serde(deserialize_with = "crate::nullable")]
+    token_version: i64,
 }
 
 /// Creates enrollment tokens (operators with node.enroll).
@@ -2700,6 +2849,17 @@ async fn issue_tokens(State(s): AppState, headers: HeaderMap, body: Bytes) -> Re
     if !operator.can(&request.organization_id, auth::NODE_ENROLL) {
         return forbidden(auth::NODE_ENROLL, &request.organization_id);
     }
+    let trust_anchor = match (request.token_version, s.command_keys.as_deref()) {
+        (0 | 1, _) => None,
+        (2, Some(keys)) => Some(keys.anchor().to_string()),
+        (2, None) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                "tokenVersion 2 needs Command's keys (deploy/scripts/keys.sh)",
+            );
+        }
+        _ => return error(StatusCode::BAD_REQUEST, "tokenVersion is 1 or 2"),
+    };
     let base = s.base_url(&headers);
     let (org, require_approval) = (request.organization_id.clone(), request.require_approval);
     if let Some(template) = &request.provision {
@@ -2710,7 +2870,11 @@ async fn issue_tokens(State(s): AppState, headers: HeaderMap, body: Bytes) -> Re
             );
         }
         // Checked before any token exists, with a token of the right shape.
-        let sample = enrollment::token(&s.instance, &"0".repeat(enrollment::SECRET_HEX_LEN));
+        let secret = "0".repeat(enrollment::SECRET_HEX_LEN);
+        let sample = match &trust_anchor {
+            Some(anchor) => enrollment::token_v2(&s.instance, anchor, &secret),
+            None => enrollment::token(&s.instance, &secret),
+        };
         let node_name = request.node_name.trim().to_lowercase();
         if let Err(e) = template.file(&base, &sample, &node_name).validate() {
             return error(StatusCode::BAD_REQUEST, &format!("provision: {e}"));
@@ -2726,6 +2890,7 @@ async fn issue_tokens(State(s): AppState, headers: HeaderMap, body: Bytes) -> Re
                 ttl: chrono::Duration::minutes(request.ttl_minutes),
                 require_approval: request.require_approval,
                 created_by: operator.subject.clone(),
+                trust_anchor,
             },
             Utc::now(),
         )
@@ -4129,7 +4294,7 @@ impl missions::Nodes for NodesVia<'_> {
         }
         let mut answer = tokio::time::timeout(
             ENGINE_COMMAND_TIMEOUT,
-            s.hub.send(node_id, method, params.clone()),
+            s.command(node_id, method, params.clone()),
         )
         .await;
         // A connection that dropped mid-command: the node reconnects by
@@ -4141,7 +4306,7 @@ impl missions::Nodes for NodesVia<'_> {
                 if s.hub.connected(node_id) {
                     answer = tokio::time::timeout(
                         ENGINE_COMMAND_TIMEOUT,
-                        s.hub.send(node_id, method, params),
+                        s.command(node_id, method, params),
                     )
                     .await;
                     break;
@@ -4508,7 +4673,7 @@ async fn fetch_artifact(
         params.insert("maxBytes".into(), json!(ARTIFACT_CHUNK_BYTES));
         let answer = tokio::time::timeout(
             Duration::from_secs(30),
-            s.hub.send_uncached(node_id, "artifact.get", params),
+            s.command_uncached(node_id, "artifact.get", params),
         )
         .await;
         let response = match answer {

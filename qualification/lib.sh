@@ -17,7 +17,10 @@ refuse_existing() {
         if podman "${item%%:*}" exists "${item#*:}"; then echo "${item%%:*} ${item#*:} exists: refusing to touch it" >&2; exit 2; fi
     done
     if podman network exists agentux-command; then echo "network agentux-command exists: refusing" >&2; exit 2; fi
-    if podman secret exists agentux-command-postgres-password; then echo "secret agentux-command-postgres-password exists: refusing" >&2; exit 2; fi
+    local secret
+    for secret in agentux-command-postgres-password agentux-command-node-ca-key agentux-command-node-ca-certificate agentux-command-signing-key; do
+        if podman secret exists "$secret"; then echo "secret $secret exists: refusing" >&2; exit 2; fi
+    done
 }
 
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*" >&2; }
@@ -130,6 +133,10 @@ deploy_bundle() {
     password=$(head -c 48 /dev/urandom | base64 | tr -d '/+=' | head -c 32)
     printf '%s' "$password" >"$work/postgres-password"
     printf '%s' "$password" | podman secret create agentux-command-postgres-password - >/dev/null
+    # Command's keys, as an operator makes them (deploy/README.md), with the
+    # image under test: an older one has no agentux-command-keys.
+    AGENTUX_KEYS_PASSPHRASE=$(head -c 24 /dev/urandom | base64) IMAGE=$image \
+        sh "$repo/deploy/scripts/keys.sh" init "$work/keys.sealed.json" >"$work/trust-anchor" 2>/dev/null
     sed -e "s|^AGENTUX_COMMAND_PUBLIC_URL=.*|AGENTUX_COMMAND_PUBLIC_URL=$url|" \
         "$repo/deploy/config/command.env.example" >"$work/command.env"
     render "$image_used"
@@ -161,5 +168,8 @@ remove_bundle() {
     for c in agentux-command agentux-command-postgres; do stop_container "$c"; done
     podman volume rm --force agentux-command-postgres >/dev/null 2>&1 || true
     podman network rm --force agentux-command >/dev/null 2>&1 || true
-    podman secret rm agentux-command-postgres-password >/dev/null 2>&1 || true
+    local secret
+    for secret in agentux-command-postgres-password agentux-command-node-ca-key agentux-command-node-ca-certificate agentux-command-signing-key; do
+        podman secret rm "$secret" >/dev/null 2>&1 || true
+    done
 }

@@ -103,10 +103,7 @@ impl Keys {
     /// The signing key's id: `ed25519-` and the first 16 hex digits of the
     /// SHA-256 of its public key, so it needs no storage of its own.
     pub fn key_id(&self) -> Result<String, String> {
-        let pair = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(&self.signing_key)
-            .map_err(|e| format!("SIGNING_KEY is not an Ed25519 PKCS#8 key: {e}"))?;
-        let digest = Sha256::digest(pair.public_key().as_ref());
-        Ok(format!("ed25519-{}", &hex::encode(digest)[..16]))
+        key_id_of(&self.signing_key)
     }
 
     /// The signer for commands.
@@ -183,6 +180,77 @@ impl Keys {
         };
         keys.check()?;
         Ok(keys)
+    }
+}
+
+fn key_id_of(signing_key: &[u8]) -> Result<String, String> {
+    let pair = aws_lc_rs::signature::Ed25519KeyPair::from_pkcs8(signing_key)
+        .map_err(|e| format!("SIGNING_KEY is not an Ed25519 PKCS#8 key: {e}"))?;
+    let digest = Sha256::digest(pair.public_key().as_ref());
+    Ok(format!("ed25519-{}", &hex::encode(digest)[..16]))
+}
+
+/// What a running Command needs to sign commands and to tell nodes what to
+/// trust: the signing key and the node CA certificate, read from the files
+/// the Podman secrets are mounted as. The CA key is not needed for it.
+pub struct Signing {
+    signer: Ed25519Signer,
+    trust: TrustMaterial,
+    anchor: String,
+}
+
+impl Signing {
+    /// From the secrets' contents: standard base64 of the PKCS#8 signing key
+    /// and of the DER CA certificate.
+    pub fn from_secrets(signing_key: &str, ca_certificate: &str) -> Result<Self, String> {
+        let decode = |name: &str, value: &str| {
+            STANDARD
+                .decode(value.trim())
+                .map_err(|e| format!("the {name} is not base64: {e}"))
+        };
+        let signing_key = decode("signing key", signing_key)?;
+        let ca_certificate = decode("node CA certificate", ca_certificate)?;
+        rustls::RootCertStore::empty()
+            .add(rustls::pki_types::CertificateDer::from(
+                ca_certificate.clone(),
+            ))
+            .map_err(|e| format!("the node CA certificate is not a CA certificate: {e}"))?;
+        let signer = Ed25519Signer::from_pkcs8(&key_id_of(&signing_key)?, &signing_key)?;
+        let trust = TrustMaterial {
+            ca_certificates: vec![URL_SAFE_NO_PAD.encode(&ca_certificate)],
+            command_keys: vec![signer.public_key()],
+        };
+        let anchor = trust.anchor()?;
+        Ok(Self {
+            signer,
+            trust,
+            anchor,
+        })
+    }
+
+    /// From the two files.
+    pub fn read(
+        signing_key_file: &std::path::Path,
+        ca_certificate_file: &std::path::Path,
+    ) -> Result<Self, String> {
+        let read = |path: &std::path::Path| {
+            std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+        };
+        Self::from_secrets(&read(signing_key_file)?, &read(ca_certificate_file)?)
+    }
+
+    pub fn signer(&self) -> &Ed25519Signer {
+        &self.signer
+    }
+
+    /// The trust material nodes receive at enrollment.
+    pub fn trust(&self) -> &TrustMaterial {
+        &self.trust
+    }
+
+    /// The trust anchor new `auxe2_` tokens carry.
+    pub fn anchor(&self) -> &str {
+        &self.anchor
     }
 }
 
@@ -326,6 +394,19 @@ mod tests {
         assert!(keys.check_token(&forged).is_err());
         let old = auxp::enrollment::token(instance, &"a".repeat(64));
         assert!(keys.check_token(&old).is_err());
+    }
+
+    #[test]
+    fn a_running_command_reads_the_same_anchor_from_its_secrets() {
+        let keys = keys();
+        let signing = Signing::from_secrets(
+            &STANDARD.encode(&keys.signing_key),
+            &format!("{}\n", STANDARD.encode(&keys.ca_certificate)),
+        )
+        .unwrap();
+        assert_eq!(signing.anchor(), keys.anchor().unwrap());
+        assert!(Signing::from_secrets(&STANDARD.encode(&keys.signing_key), "AAAA").is_err());
+        assert!(Signing::from_secrets("AAAA", &STANDARD.encode(&keys.ca_certificate)).is_err());
     }
 
     #[test]

@@ -81,7 +81,7 @@ dependencies = [
  "agentux-store",
  "agentuxd",
  "async-trait",
- "auxp 0.1.0 (git+https://github.com/agentux-os/agentux-protocol?rev=b337cf3ab47895ff7f6840a12d8d1e5f312938c5)",
+ "auxp 0.1.0 (git+https://github.com/agentux-os/agentux-protocol?rev=911a24b51949ccf85b777d4ec5bd7454b966fc1b)",
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
@@ -93,6 +93,7 @@ dependencies = [
  "getrandom 0.3.4",
  "hex",
  "http-body-util",
+ "jiff 0.2.38",
  "jsonschema",
  "jsonwebtoken",
  "lettre",
@@ -381,7 +382,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "auxp"
 version = "0.1.0"
-source = "git+https://github.com/agentux-os/agentux-protocol?rev=b337cf3ab47895ff7f6840a12d8d1e5f312938c5#b337cf3ab47895ff7f6840a12d8d1e5f312938c5"
+source = "git+https://github.com/agentux-os/agentux-protocol?rev=911a24b51949ccf85b777d4ec5bd7454b966fc1b#911a24b51949ccf85b777d4ec5bd7454b966fc1b"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
