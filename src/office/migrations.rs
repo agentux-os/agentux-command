@@ -90,6 +90,10 @@ const FILES: &[(&str, &str)] = &[
         "021_sonar_reports.sql",
         include_str!("../../migrations/021_sonar_reports.sql"),
     ),
+    (
+        "022_node_command_first_sent.sql",
+        include_str!("../../migrations/022_node_command_first_sent.sql"),
+    ),
 ];
 
 /// The migration whose tables are folded from the retained event log.
@@ -188,7 +192,7 @@ mod tests {
         assert_eq!(
             migration_versions(),
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22
             ]
         );
     }

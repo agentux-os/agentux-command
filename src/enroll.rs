@@ -82,6 +82,9 @@ pub struct TokenRequest {
     pub ttl: Duration,
     pub require_approval: bool,
     pub created_by: String,
+    /// The trust anchor of Command's keys (agentux-protocol ADR 0022): the
+    /// tokens are `auxe2_` tokens carrying it. Without it, `auxe1_`.
+    pub trust_anchor: Option<String>,
 }
 
 /// Shown once, when it is created.
@@ -160,8 +163,11 @@ fn same(a: &str, b: &str) -> bool {
     a.as_bytes().ct_eq(b.as_bytes()).into()
 }
 
-fn new_token(instance: &str) -> String {
-    auxp::enrollment::token(instance, &random_hex(32))
+fn new_token(instance: &str, trust_anchor: Option<&str>) -> String {
+    match trust_anchor {
+        Some(anchor) => auxp::enrollment::token_v2(instance, anchor, &random_hex(32)),
+        None => auxp::enrollment::token(instance, &random_hex(32)),
+    }
 }
 
 fn new_secret() -> String {
@@ -320,7 +326,7 @@ impl Store for Memory {
         let mut state = self.lock();
         let issued = (0..request.count)
             .map(|_| {
-                let token = new_token(&self.instance);
+                let token = new_token(&self.instance, request.trust_anchor.as_deref());
                 let expires_at = now + request.ttl;
                 state.tokens.insert(
                     hash(&token),
@@ -462,7 +468,7 @@ impl Store for Postgres {
         let tx = client.transaction().await?;
         let mut issued = Vec::new();
         for _ in 0..request.count {
-            let token = new_token(&instance);
+            let token = new_token(&instance, request.trust_anchor.as_deref());
             let expires_at = now + request.ttl;
             tx.execute(
                 "INSERT INTO enrollment_tokens (token_hash, organization_id, node_name, require_approval, expires_at, created_by) VALUES ($1, $2, $3, $4, $5, $6)",
@@ -645,8 +651,11 @@ mod tests {
     #[test]
     fn token_instances_are_read_from_well_formed_tokens_only() {
         let instance = new_instance_id();
-        let token = new_token(&instance);
+        let token = new_token(&instance, None);
         assert_eq!(token_instance(&token), Some(instance.as_str()));
+        let anchored = new_token(&instance, Some(&"b".repeat(64)));
+        assert!(anchored.starts_with("auxe2_"));
+        assert_eq!(token_instance(&anchored), Some(instance.as_str()));
         assert_eq!(
             token_instance(&format!(" {token}\n")),
             Some(instance.as_str())

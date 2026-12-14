@@ -110,8 +110,21 @@ enrollment tokens carry.
   same, so enrolled nodes keep trusting Command.
 - `init` and `restore` refuse to run when any of the secrets exists.
 
-Command does not read these secrets yet; signed commands and node
-certificates arrive in later releases.
+Command's Quadlet mounts the signing key and the CA certificate (not the CA
+key) and names them in `AGENTUX_COMMAND_SIGNING_KEY_FILE` and
+`AGENTUX_COMMAND_NODE_CA_CERTIFICATE_FILE`. With them, Command:
+- signs every command to a node that negotiated `command.signatures.v1`, and
+  signs a resend again; a node that did not negotiate it gets its commands as
+  before;
+- does not send a signed `commandId` again 24 hours after it first sent it:
+  the operator route answers 409 and a mission step that the node never took
+  fails. Command records when it first sent each one (migration 022);
+- issues `auxe2_` enrollment tokens carrying the trust anchor, refuses a
+  token naming other keys, and returns the CA certificate and the signing key
+  in the enrollment answer.
+
+Command logs the trust anchor at startup; check it against `keys.sh anchor`.
+Node certificates (mTLS) come in a later release.
 
 ## Operations
 
@@ -418,6 +431,18 @@ of the backup: revoke anything issued after it was taken.
 3. Command applies its migrations at startup. They are forward-only and
    additive; one that fails leaves the database as it was, and Command does
    not start. Check `/readyz` and `agentux-command check`.
+
+**Upgrading to the release that signs commands.** Its Quadlet names the
+secrets of [Command's keys](#commands-keys), and Podman does not start
+Command without them. Create them first, then install the new Quadlet:
+
+```sh
+deploy/scripts/keys.sh init /root/agentux-command-keys.sealed.json
+```
+
+Nodes enrolled before keep working: they get signed commands once their
+Core offers `command.signatures.v1`. Tokens issued before the upgrade are
+`auxe1_` and still enroll.
 
 **Upgrading to 0.3.0.** The bundle network now has a fixed range and Command
 a fixed address (see [Egress](#egress)). Podman keeps an existing network as

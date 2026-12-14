@@ -861,6 +861,22 @@ impl Engine {
         // Not dispatched yet, or dispatched without an answer saved: send
         // (again) the same command.
         let first_dispatch = state.status.is_empty();
+        // The same commandId is not sent again after the resend window
+        // (agentux-protocol ADR 0022): the node may no longer remember it.
+        if !first_dispatch
+            && state
+                .started_at
+                .is_some_and(|at| now - at >= Duration::hours(STEP_TIMEOUT_HOURS))
+        {
+            state.status = "failed".into();
+            state.error = format!(
+                "step {} was not taken by node {} within {STEP_TIMEOUT_HOURS} h",
+                run.step, state.node_id
+            );
+            state.finished_at = Some(now);
+            run.steps.insert(run.step.clone(), state);
+            return self.commit(run, "mission.run.step_failed", None).await;
+        }
         let (node, placement) = if !state.node_id.is_empty() && !first_dispatch {
             // The same command goes again to the node it was sent to.
             (state.node_id.clone(), state.placement.clone())

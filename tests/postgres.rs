@@ -2506,3 +2506,81 @@ async fn sonar_reports_and_their_unlocks_survive_in_the_database() {
     assert!(!relocked.unlocked);
     assert!(relocked.unlock_ref.is_none() && relocked.unlocked_at.is_none());
 }
+
+/// A signed commandId first sent more than 24 hours ago is refused, also
+/// after a restart: the record is in the database (agentux-protocol ADR
+/// 0022).
+#[tokio::test]
+async fn a_signed_command_id_is_not_sent_again_after_the_resend_window() {
+    use base64::Engine as _;
+    let Some((_, pool, _, schema)) = store().await else {
+        return;
+    };
+    let keys = agentux_command::keys::Keys::generate(chrono::Utc::now().date_naive()).unwrap();
+    let signing = agentux_command::keys::Signing::from_secrets(
+        &base64::engine::general_purpose::STANDARD.encode(&keys.signing_key),
+        &base64::engine::general_purpose::STANDARD.encode(&keys.ca_certificate),
+    )
+    .unwrap();
+    let handler = Handler::postgres(&url_with_schema(&schema))
+        .await
+        .unwrap()
+        .with_demo_tokens(true)
+        .with_node_tokens(parse_node_tokens("window-node=s3cret"))
+        .with_command_keys(signing);
+    let app = handler.router();
+    let hello = json!({
+        "jsonrpc": "2.0", "id": "hello", "method": "node.hello",
+        "params": common::params("window-org", "window-node", json!({
+            "capabilities": [auxp::signature::CAPABILITY],
+            "agentuxVersion": "test", "supportedProtocolVersions": ["v1"]
+        }))
+    });
+    let (status, response) =
+        common::call(&app, "POST", "/v1/protocol/messages", "s3cret", Some(hello)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{response}");
+
+    pool.get()
+        .await
+        .unwrap()
+        .execute(
+            "INSERT INTO node_command_first_sent (organization_id, node_id, command_id, first_sent_at)
+             VALUES ('window-org', 'window-node', 'cmd-old', now() - interval '25 hours')",
+            &[],
+        )
+        .await
+        .unwrap();
+    let command = |id: &str| json!({"method": "harness.list", "commandId": id, "params": {}});
+    let (status, body) = common::call(
+        &app,
+        "POST",
+        "/v1/nodes/window-node/commands",
+        "demo-leader",
+        Some(command("cmd-old")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+
+    // A new commandId is recorded, then goes to the node (not connected).
+    let (status, body) = common::call(
+        &app,
+        "POST",
+        "/v1/nodes/window-node/commands",
+        "demo-leader",
+        Some(command("cmd-new")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    let recorded: i64 = pool
+        .get()
+        .await
+        .unwrap()
+        .query_one(
+            "SELECT count(*) FROM node_command_first_sent WHERE command_id = 'cmd-new'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(recorded, 1);
+}
