@@ -1788,6 +1788,83 @@ async fn rollback_catalog(
     }
 }
 
+/// Sends Command's keys to a node that negotiated `command.signatures.v1`
+/// (agentux-protocol ADR 0022), once per command connection: a node without
+/// keys takes them on first use, a node with them checks the command with
+/// the keys it holds. The node answers with the trust anchor it uses and
+/// whether it is confirmed, which the audit log keeps.
+fn schedule_node_keys(state: Arc<Inner>, organization_id: String, node_id: String) {
+    tokio::spawn(deliver_node_keys(state, organization_id, node_id));
+}
+
+async fn deliver_node_keys(s: Arc<Inner>, organization_id: String, node_id: String) {
+    let Some(keys) = s.command_keys.clone() else {
+        return;
+    };
+    if !node_accepted(&s, &organization_id, &node_id, auxp::signature::CAPABILITY)
+        || !s.hub.connected(&node_id)
+    {
+        return;
+    }
+    let command_id = format!("keys-{}", random_hex(12));
+    let mut params = Map::new();
+    for (key, value) in [
+        ("protocolVersion", json!("v1")),
+        ("organizationId", json!(organization_id)),
+        ("nodeId", json!(node_id)),
+        ("messageId", json!(command_id)),
+        ("commandId", json!(command_id)),
+        (
+            "occurredAt",
+            json!(Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true)),
+        ),
+        ("commandInstanceId", json!(s.instance)),
+        ("caCertificates", json!(keys.trust().ca_certificates)),
+        ("commandKeys", json!(keys.trust().command_keys)),
+    ] {
+        params.insert(key.into(), value);
+    }
+    let answer =
+        tokio::time::timeout(COMMAND_TIMEOUT, s.command(&node_id, "node.keys", params)).await;
+    let mut data =
+        json!({"nodeId": node_id, "commandId": command_id, "trustAnchor": keys.anchor()});
+    match answer {
+        Ok(Ok(answer)) => match (answer.result, answer.error) {
+            (Some(result), None) => {
+                data["status"] = json!(if result["trustAnchor"].as_str() == Some(keys.anchor()) {
+                    "applied"
+                } else {
+                    "mismatch"
+                });
+                data["nodeTrustAnchor"] = result["trustAnchor"].clone();
+                data["confirmed"] = result["confirmed"].clone();
+            }
+            (_, error) => {
+                data["status"] = json!("refused");
+                data["error"] = json!(error.map(|e| e.message));
+            }
+        },
+        Ok(Err(e)) => {
+            data["status"] = json!("unreachable");
+            data["error"] = json!(e.to_string());
+        }
+        Err(_) => {
+            data["status"] = json!("unreachable");
+            data["error"] = json!("the node did not answer in time");
+        }
+    }
+    s.audit_as(
+        &organization_id,
+        "node.keys.delivery",
+        definitions::Actor {
+            kind: "service".into(),
+            id: "agentux-command".into(),
+        },
+        data,
+    )
+    .await;
+}
+
 fn schedule_node_resume(state: Arc<Inner>, organization_id: String, node_id: String) {
     tokio::spawn(resume_node(state, organization_id, node_id));
 }
@@ -2379,6 +2456,7 @@ async fn message(State(s): AppState, headers: HeaderMap, body: Bytes) -> Respons
                     );
                 }
                 s.apply(&body, accepted_capabilities.clone());
+                schedule_node_keys(s.clone(), organization_id.clone(), p.node_id.clone());
                 schedule_catalog_delivery(s.clone(), organization_id.clone(), p.node_id.clone());
             } else if protocol::is_event(&message.method) {
                 match accept_node_event(s.clone(), &body, &message, &organization_id, &p.node_id)
@@ -2463,6 +2541,11 @@ async fn connect(
             };
             let resume_state = state.clone();
             let on_connected = move || {
+                schedule_node_keys(
+                    resume_state.clone(),
+                    resume_organization.clone(),
+                    resume_node.clone(),
+                );
                 schedule_catalog_delivery(
                     resume_state.clone(),
                     resume_organization.clone(),

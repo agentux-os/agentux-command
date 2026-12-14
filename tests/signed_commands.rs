@@ -65,6 +65,29 @@ fn keys() -> (Keys, Signing) {
     (keys, signing)
 }
 
+/// The `node.keys` Command sends when a node that negotiated signatures
+/// connects: signed, carrying the keys; answered as a node would.
+async fn take_keys(socket: &mut Socket, trust: &TrustMaterial, node: &str, instance: &str) {
+    let keys = next_command(socket).await;
+    assert_eq!(keys["method"], "node.keys", "{keys}");
+    verify(&keys, trust, node, instance);
+    auxp::validate_with_capabilities(&keys, &[CAPABILITY]).unwrap();
+    assert_eq!(keys["params"]["commandKeys"], json!(trust.command_keys));
+    assert_eq!(
+        keys["params"]["caCertificates"],
+        json!(trust.ca_certificates)
+    );
+    socket
+        .send(Message::Text(
+            json!({"jsonrpc": "2.0", "id": keys["id"],
+                   "result": {"trustAnchor": trust.anchor().unwrap(), "confirmed": false}})
+            .to_string()
+            .into(),
+        ))
+        .await
+        .unwrap();
+}
+
 fn verify(command: &Value, trust: &TrustMaterial, node: &str, instance: &str) {
     verify_command(
         command,
@@ -130,6 +153,7 @@ async fn commands_to_nodes_that_negotiated_signatures_are_signed_and_resends_sig
     // The first transmission: signed for this node, this organization and
     // this Command. The node drops the connection before answering.
     let mut node1 = dial(&address, "node-1", "t1").await;
+    take_keys(&mut node1, &trust, "node-1", &instance).await;
     let first = send("node-1", "cmd-signed-1");
     let sent = next_command(&mut node1).await;
     verify(&sent, &trust, "node-1", &instance);
@@ -141,6 +165,7 @@ async fn commands_to_nodes_that_negotiated_signatures_are_signed_and_resends_sig
     // The resend: the same commandId, signed again with a later occurredAt.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let mut node1 = dial(&address, "node-1", "t1").await;
+    take_keys(&mut node1, &trust, "node-1", &instance).await;
     let again = send("node-1", "cmd-signed-1");
     let resent = next_command(&mut node1).await;
     verify(&resent, &trust, "node-1", &instance);
@@ -169,6 +194,28 @@ async fn commands_to_nodes_that_negotiated_signatures_are_signed_and_resends_sig
     let unsigned = next_command(&mut node2).await;
     assert!(unsigned["params"].get("signature").is_none(), "{unsigned}");
     assert!(unsigned["params"].get("expiresAt").is_none(), "{unsigned}");
+
+    // Each key delivery is audited with the anchor the node answered.
+    let (_, events) = call(
+        &app,
+        "GET",
+        "/v1/organizations/acme/events?limit=200",
+        "demo-leader",
+        None,
+    )
+    .await;
+    let deliveries: Vec<&Value> = events["events"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{events}"))
+        .iter()
+        .map(|logged| &logged["event"])
+        .filter(|e| e["eventType"] == "node.keys.delivery")
+        .collect();
+    assert_eq!(deliveries.len(), 2, "one per connection: {deliveries:?}");
+    for delivery in deliveries {
+        assert_eq!(delivery["data"]["status"], "applied", "{delivery}");
+        assert_eq!(delivery["data"]["confirmed"], false);
+    }
 }
 
 #[tokio::test]
