@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 # AUXP, shared with agentux-core's node gateway and tested against the
 # protocol's schemas.
-auxp = { git = "https://github.com/agentux-os/agentux-protocol", rev = "91f3a58eb30b4f5764ebb3bc9003a68b11563036" }
+auxp = { git = "https://github.com/agentux-os/agentux-protocol", rev = "eaa2e02ca7a98c421ec478fbaece24a803556a81" }
 async-trait = "0.1"
 # Command's own keys (src/keys.rs): Ed25519, PBKDF2 and AES-GCM.
 aws-lc-rs = "1.19"
