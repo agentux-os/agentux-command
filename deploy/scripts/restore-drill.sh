@@ -1,7 +1,8 @@
 #!/bin/sh
 # The restore drill (CI runs it): fills a Command database, backs it up,
 # restores the backup into a fresh database, and checks that the restored
-# one holds the same and that its projections match their event log.
+# one holds the same and that its projections match their event log, and
+# that node revocations made after the backup are re-applied.
 #
 #   deploy/scripts/restore-drill.sh target/debug/agentux-command
 #
@@ -68,10 +69,24 @@ kill "$server"
 wait "$server" 2>/dev/null || true
 server=
 
+sql() { "$engine" exec -i "drill-pg-$1" psql --quiet --no-psqlrc --no-align --tuples-only -v ON_ERROR_STOP=1 -U agentux -d agentux -c "$2"; }
+# Two enrolled nodes.
+sql a "INSERT INTO node_credentials (node_id, organization_id, secret_hash, approved) VALUES
+    ('node-stolen', 'acme', 'hash-1', true), ('node-kept', 'acme', 'hash-2', true)"
+
 before=$(AGENTUX_COMMAND_DATABASE_URL=$url_a "$bin" check)
 PG_CONTAINER=drill-pg-a "$here/backup.sh" "$work/backups" >"$work/dump-path"
-PG_CONTAINER=drill-pg-b "$here/restore.sh" --yes "$(cat "$work/dump-path")"
+# After the backup, node-stolen is revoked: the off-site copy has it.
+sql a "UPDATE node_credentials SET revoked_at = now() WHERE node_id = 'node-stolen'"
+PG_CONTAINER=drill-pg-a "$here/revocations.sh" export >"$work/revocations.jsonl"
+grep -q '"nodeId": "node-stolen"' "$work/revocations.jsonl" || { echo "the revocation was not exported" >&2; cat "$work/revocations.jsonl" >&2; exit 1; }
+# The event sink saw a revocation of node-kept from before its enrollment:
+# a node id enrolled again, which must stay.
+echo '{"eventType": "node.revoked", "organizationId": "acme", "nodeId": "command.audit", "occurredAt": "2000-01-01T00:00:00Z", "data": {"nodeId": "node-kept"}}' >"$work/events.jsonl"
+PG_CONTAINER=drill-pg-b "$here/restore.sh" --yes "$(cat "$work/dump-path")" "$work/revocations.jsonl" "$work/events.jsonl"
 after=$(AGENTUX_COMMAND_DATABASE_URL=$url_b "$bin" check)
+revoked=$(sql b "SELECT string_agg(node_id, ',' ORDER BY node_id) FROM node_credentials WHERE revoked_at IS NOT NULL")
+[ "$revoked" = node-stolen ] || { echo "revoked after the restore: '$revoked', not node-stolen alone" >&2; exit 1; }
 echo "before: $before"
 echo "after:  $after"
 [ "$before" = "$after" ] || { echo "the restored database differs" >&2; exit 1; }

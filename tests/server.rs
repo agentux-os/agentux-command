@@ -729,6 +729,48 @@ async fn tokens_come_with_provision_files() {
 }
 
 #[tokio::test]
+async fn tokens_name_the_nodes_address_when_it_is_another() {
+    let app = Handler::new()
+        .with_public_url("https://command.acme.org/")
+        .with_node_url("https://nodes.command.acme.org/")
+        .router();
+    let (status, issued) = call(
+        &app,
+        "POST",
+        "/v1/enrollment-tokens",
+        "demo-leader",
+        Some(json!({
+            "organizationId": "acme", "provision": {"profile": "node", "user": "dev"},
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(issued["nodeUrl"], "https://nodes.command.acme.org");
+    assert_eq!(
+        issued["tokens"][0]["provision"]["command"]["url"],
+        "https://nodes.command.acme.org"
+    );
+
+    let app = Handler::new()
+        .with_public_url("https://command.acme.org/")
+        .router();
+    let (_, issued) = call(
+        &app,
+        "POST",
+        "/v1/enrollment-tokens",
+        "demo-leader",
+        Some(json!({
+            "organizationId": "acme",
+        })),
+    )
+    .await;
+    assert_eq!(
+        issued["nodeUrl"], "https://command.acme.org",
+        "the public address otherwise"
+    );
+}
+
+#[tokio::test]
 async fn the_node_list_needs_an_operator() {
     let app = Handler::new().router();
     for token in ["", "not-a-token"] {

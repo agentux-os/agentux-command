@@ -121,6 +121,18 @@ async fn run() -> Result<(), String> {
     if !public_url.is_empty() {
         handler = handler.with_public_url(&public_url);
     }
+    let node_url = env("AGENTUX_COMMAND_NODE_URL");
+    if !node_url.is_empty() {
+        let parsed = url::Url::parse(&node_url)
+            .map_err(|e| format!("AGENTUX_COMMAND_NODE_URL {node_url:?}: {e}"))?;
+        if parsed.scheme() != "https" {
+            return Err(
+                "AGENTUX_COMMAND_NODE_URL must be https: nodes reach Command's own TLS there"
+                    .into(),
+            );
+        }
+        handler = handler.with_node_url(&node_url);
+    }
     // A2A at the edge (agentux ADR 0025): off unless turned on, and then
     // only behind this server's own HTTPS address, which its card names.
     match env("AGENTUX_COMMAND_A2A").as_str() {

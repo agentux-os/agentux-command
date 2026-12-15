@@ -30,6 +30,18 @@ use serde_json::{Map, Value};
 /// The contract major version this server reads.
 pub const SCHEMA_MAJOR: &str = "1";
 
+/// `organization.node_authentication` when the organization's nodes must
+/// prove who they are with a certificate, never a bearer credential
+/// (agentux ADR 0031). Absent, both are accepted.
+pub const NODE_AUTHENTICATION_CERTIFICATE: &str = "certificate";
+
+/// Whether `document` requires its organization's nodes to use
+/// certificates.
+pub fn requires_node_certificates(document: &Value) -> bool {
+    document["organization"]["node_authentication"].as_str()
+        == Some(NODE_AUTHENTICATION_CERTIFICATE)
+}
+
 /// The permission vocabulary of ADR 0015 (a role's `permissions`).
 pub const PERMISSIONS: &[&str] = &[
     "organization.read",
@@ -82,6 +94,13 @@ pub fn validate(document: &Value, organization_id: &str) -> Vec<String> {
         }
         if text(org, "name").trim().is_empty() {
             problems.push("organization.name is required".into());
+        }
+        if let Some(value) = org.get("node_authentication")
+            && value.as_str() != Some(NODE_AUTHENTICATION_CERTIFICATE)
+        {
+            problems.push(format!(
+                "organization.node_authentication is {NODE_AUTHENTICATION_CERTIFICATE:?} when set (found {value})"
+            ));
         }
     }
 

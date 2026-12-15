@@ -69,6 +69,13 @@ pub struct Node {
     /// When the node last refused a command as `command_signature_invalid`.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub signature_refused_at: String,
+    /// How the node authenticated its latest request (agentux ADR 0031):
+    /// `certificate`, or `credential` (a bearer credential or token).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub authentication: String,
+    /// When the latest certificate it presented expires (RFC 3339).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub certificate_not_after: String,
     /// Whether the node has its command connection open (set by the server).
     pub connected: bool,
     /// `online`, `degraded` or `offline`, from how long ago it was last
@@ -280,6 +287,8 @@ impl Registry {
             node.signature_refused_at = known.signature_refused_at.clone();
             node.clock_offset_seconds = known.clock_offset_seconds;
             node.clock_status = known.clock_status.clone();
+            node.authentication = known.authentication.clone();
+            node.certificate_not_after = known.certificate_not_after.clone();
         }
         node.status = "online".into();
         self.stored(&node);
@@ -303,6 +312,29 @@ impl Registry {
     /// Records what the node answered `node.keys`.
     pub fn set_command_trust(&self, id: &str, organization_id: &str, trust: Value) {
         self.update(id, organization_id, |node| node.command_trust = Some(trust));
+    }
+
+    /// Records how the node authenticated a request: with a certificate
+    /// that expires at `certificate_not_after`, or with a credential
+    /// (`None`). Stored only when it changes.
+    pub fn authenticated(&self, id: &str, certificate_not_after: Option<String>) {
+        let mut nodes = self.lock();
+        let Some(node) = nodes.get_mut(id) else {
+            return;
+        };
+        let authentication = if certificate_not_after.is_some() {
+            "certificate"
+        } else {
+            "credential"
+        };
+        let not_after = certificate_not_after.unwrap_or_else(|| node.certificate_not_after.clone());
+        if node.authentication == authentication && node.certificate_not_after == not_after {
+            return;
+        }
+        node.authentication = authentication.into();
+        node.certificate_not_after = not_after;
+        let node = node.clone();
+        self.stored(&node);
     }
 
     /// Records that the node refused a command's signature at `at`.

@@ -74,6 +74,8 @@ case "$command" in
             pg_dump) printf 'fake PostgreSQL custom dump\n' ;;
             pg_restore) [ "${FAKE_PG_RESTORE_FAIL:-0}" = 0 ] || exit 1; cat >/dev/null ;;
             pg_isready) exit 0 ;;
+            # revocations.sh export
+            psql) printf '%s\n' '{"nodeId": "node-1", "organizationId": "acme", "enrolledAt": "2026-12-01T10:00:00+00:00", "revokedAt": "2026-12-10T09:00:00+00:00"}' ;;
             # restore.sh: pg_restore and psql in one shell, in one transaction.
             sh) case "$*" in *pg_restore*psql*) [ "${FAKE_PG_RESTORE_FAIL:-0}" = 0 ] || exit 1; cat >/dev/null ;;
                 *) echo "unexpected fake podman exec sh" >&2; exit 2 ;; esac ;;
@@ -159,6 +161,7 @@ backup_success=$(metric agentux_command_backup_last_success_timestamp_seconds)
 [ "$(metric agentux_command_backup_failures_total)" = 0 ] || fail "successful backup was counted as a failure"
 [ "$(find "$FAKE_RESTIC_SNAPSHOT/latest" -type f -name 'agentux-command-*.dump' | wc -l)" -eq 1 ] || fail "Restic did not receive the database dump"
 [ "$(cat "$FAKE_RESTIC_SNAPSHOT/latest/staging/event-archives/events.jsonl")" = 'archived event fixture' ] || fail "Restic did not receive the configured event archive"
+grep -q '"nodeId": "node-1"' "$FAKE_RESTIC_SNAPSHOT/latest/staging/agentux-command-revocations.jsonl" || fail "Restic did not receive the node revocations"
 
 FAKE_RESTIC_BACKUP_FAIL=1
 export FAKE_RESTIC_BACKUP_FAIL
