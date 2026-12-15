@@ -75,8 +75,18 @@ for _ in $(seq "${BACKUP_VERIFY_DB_START_ATTEMPTS:-60}"); do
 done
 [ -n "$ready" ] || { echo "verify-offsite-backup: temporary PostgreSQL did not become ready" >&2; exit 1; }
 
+# The snapshot's node revocations, re-applied as a restore would, so a
+# file that can not be read fails here (agentux ADR 0031). Snapshots made
+# before Command kept them have none.
+set --
+revocations="$(dirname "$dump")/agentux-command-revocations.jsonl"
+if [ -f "$revocations" ]; then
+    set -- "$revocations"
+else
+    echo "verify-offsite-backup: the latest snapshot has no node revocations file (made before Command kept one)" >&2
+fi
 PG_CONTAINER="$verify_db" PG_DATABASE=agentux PG_USER=agentux ENGINE="$engine" \
-    "$here/restore.sh" --yes "$dump"
+    "$here/restore.sh" --yes "$dump" "$@"
 
 "$engine" run --rm --network "$verify_network" \
     --entrypoint /usr/local/bin/agentux-command \

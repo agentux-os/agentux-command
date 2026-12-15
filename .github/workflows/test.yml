@@ -64,7 +64,7 @@ jobs:
       - run: node scripts/validate-bundle.mjs
       - name: Validate backup workflow shell scripts
         run: |
-          for script in deploy/scripts/backup-lock.sh deploy/scripts/backup-status.sh deploy/scripts/backup-offsite.sh deploy/scripts/verify-offsite-backup.sh tests/backup-workflow.sh; do
+          for script in deploy/scripts/backup-lock.sh deploy/scripts/backup-status.sh deploy/scripts/revocations.sh deploy/scripts/restore.sh deploy/scripts/backup-offsite.sh deploy/scripts/verify-offsite-backup.sh tests/backup-workflow.sh; do
             sh -n "$script"
           done
           sh tests/backup-workflow.sh

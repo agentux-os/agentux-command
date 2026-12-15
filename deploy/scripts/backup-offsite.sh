@@ -56,6 +56,12 @@ dump=$(PG_CONTAINER="${PG_CONTAINER:-agentux-command-postgres}" \
     PG_DATABASE="${PG_DATABASE:-agentux}" PG_USER="${PG_USER:-agentux}" \
     ENGINE="${ENGINE:-podman}" "$here/backup.sh" "$stage_dir")
 [ -s "$dump" ] && [ -s "$dump.sha256" ] || { echo "backup-offsite: dump or checksum is missing" >&2; exit 1; }
+# Every node revocation, beside the dump: restoring an older snapshot
+# re-applies them from the latest one (restore.sh, agentux ADR 0031).
+PG_CONTAINER="${PG_CONTAINER:-agentux-command-postgres}" \
+    PG_DATABASE="${PG_DATABASE:-agentux}" PG_USER="${PG_USER:-agentux}" \
+    ENGINE="${ENGINE:-podman}" "$here/revocations.sh" export \
+    >"$stage_dir/agentux-command-revocations.jsonl"
 
 restic backup --group-by host,tags --tag agentux-command "$stage_dir"
 restic forget --group-by host,tags --tag agentux-command \

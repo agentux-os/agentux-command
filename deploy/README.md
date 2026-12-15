@@ -163,7 +163,34 @@ every client for a certificate from the node CA, without requiring one:
 - **Bearer credentials** keep working during the migration.
 
 Node traffic and `POST /v1/enroll` must reach Command's own TLS: a proxy
-that terminates TLS passes them through by SNI.
+that terminates TLS passes them through by SNI. When nodes use another
+host name for that, set it in `AGENTUX_COMMAND_NODE_URL`: provision files
+and the enrollment instructions name it instead of
+`AGENTUX_COMMAND_PUBLIC_URL`.
+
+**Requiring certificates.** Once every node of an organization has a
+certificate, set `node_authentication: certificate` under `organization` in
+its definition and publish it:
+- Command then refuses the organization's bearer credentials: enrolled
+  credentials, static `AGENTUX_COMMAND_NODE_TOKENS`, and the development
+  switch `AGENTUX_COMMAND_INSECURE_OPEN_NODES`.
+- Command connections opened with a credential are closed; nodes with a
+  certificate connect again with it.
+- Publishing it needs the node CA key (409 otherwise), and the audit log
+  records the change (`organization.node_authentication.changed`).
+- A later definition without it accepts credentials again.
+
+Before that, the Office lists, for each node, whether it last connected
+with its certificate or a credential, and when its certificate expires.
+
+**Revocations survive a restore.** Restoring a backup brings back the
+nodes revoked since, and the certificates they held. So every revocation
+also leaves the host:
+- to the event sink (`node.revoked`), when one is configured;
+- with each off-site backup (`agentux-command-revocations.jsonl`, from
+  `deploy/scripts/revocations.sh export`).
+
+`restore.sh` re-applies them (Restore, below).
 
 #### Rotating the signing key
 
@@ -459,10 +486,29 @@ backup with the existing `backup.sh` workflow as well.
 
 ```sh
 systemctl stop agentux-command
-deploy/scripts/restore.sh --yes /var/lib/agentux/command/backups/agentux-command-<time>.dump
+deploy/scripts/restore.sh --yes /var/lib/agentux/command/backups/agentux-command-<time>.dump \
+    [<latest snapshot>/agentux-command-revocations.jsonl] [<node.revoked events>.jsonl]
 systemctl start agentux-command
 podman exec agentux-command agentux-command check
 ```
+
+**Node revocations made after the backup** are re-applied (agentux ADR
+0031):
+- `restore.sh` reads the revocations of the database it replaces before
+  replacing it.
+- It also takes the files given after the dump: the revocations file of the
+  latest off-site snapshot, when you restore an older one, and the
+  `node.revoked` events your event sink received since the backup, one JSON
+  event per line.
+- A revocation applies only to the enrollment it was made for (or an older
+  one), so a node id enrolled again later is left alone.
+
+What this can not bring back:
+- Without an event sink, revocations made after the last off-site upload
+  are lost with the host.
+- A certificate that was current at the time of the backup, and stolen
+  since, is accepted again until its node connects with its newer one or
+  the node is revoked again. Watch for nodes you replaced since the backup.
 
 The restore checks the dump's sha256, then runs in one transaction (all or
 nothing): it empties the database's `public` schema and loads the dump, so it
@@ -477,7 +523,8 @@ credentials, then restore the latest snapshot to a temporary directory with
 `restic restore latest --target <directory>`. Find the
 `agentux-command-*.dump` and `.sha256` files there, bootstrap the Command
 bundle, start PostgreSQL only, and run `deploy/scripts/restore.sh --yes
-<restored-dump>`. Start Command and run `podman exec agentux-command
+<restored-dump> <restored-dir>/agentux-command-revocations.jsonl`, adding
+the `node.revoked` events your event sink received since. Start Command and run `podman exec agentux-command
 agentux-command check` before reconnecting operators and nodes. Keep the
 Restic password recovery key separate from the remote repository; without it,
 encrypted snapshots cannot be recovered.

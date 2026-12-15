@@ -115,8 +115,13 @@ struct Inner {
     instance: String,
     /// Accept protocol messages from nodes nobody enrolled (the demo only).
     open_nodes: bool,
-    /// The address nodes reach this server at, for provision files.
+    /// This server's address: the Office's origin, OIDC's callback, and
+    /// the nodes' address unless `node_url` names another.
     public_url: String,
+    /// The address nodes reach this server at, when it is not `public_url`
+    /// (AGENTUX_COMMAND_NODE_URL, agentux ADR 0031): a host name a TLS
+    /// terminator passes through to Command's own TLS.
+    node_url: String,
     /// Operators' service tokens (and, later, sessions).
     service_tokens: Arc<dyn ServiceTokens>,
     /// Accept the demo tokens (the demo server; development only).
@@ -168,6 +173,10 @@ struct Inner {
     node_ca: Option<Arc<crate::keys::NodeCa>>,
     /// Held around each decision on a node's certificate record.
     certificate_decisions: tokio::sync::Mutex<()>,
+    /// Per organization, whether its newest published definition requires
+    /// node certificates (`organization.node_authentication`), as last
+    /// read; replaced at each publication.
+    node_certificates_required: std::sync::Mutex<HashMap<String, bool>>,
     /// Process-local low-cardinality HTTP metrics.
     metrics: Arc<Metrics>,
     /// Dedicated scrape bearer token; absent means the endpoint is disabled.
@@ -222,6 +231,7 @@ impl Handler {
                 instance,
                 open_nodes: true,
                 public_url: String::new(),
+                node_url: String::new(),
                 service_tokens: Arc::new(auth::MemoryTokens::default()),
                 demo_tokens: true,
                 sessions: Arc::new(auth::MemorySessions::default()),
@@ -244,6 +254,7 @@ impl Handler {
                 command_keys: None,
                 node_ca: None,
                 certificate_decisions: tokio::sync::Mutex::new(()),
+                node_certificates_required: Default::default(),
                 metrics: Arc::new(Metrics::default()),
                 metrics_token: None,
                 event_sink_configured: false,
@@ -462,10 +473,19 @@ impl Handler {
         self
     }
 
-    /// The address nodes use (AGENTUX_COMMAND_PUBLIC_URL); without it,
+    /// This server's address (AGENTUX_COMMAND_PUBLIC_URL), which nodes
+    /// also use unless [`Self::with_node_url`] names another; without it,
     /// provision files use the address the operator's request came to.
     pub fn with_public_url(mut self, url: &str) -> Self {
         self.inner.public_url = url.trim().trim_end_matches('/').to_string();
+        self
+    }
+
+    /// The address nodes use when it is not the public one
+    /// (AGENTUX_COMMAND_NODE_URL): enrollment tokens' instructions and
+    /// provision files name it.
+    pub fn with_node_url(mut self, url: &str) -> Self {
+        self.inner.node_url = url.trim().trim_end_matches('/').to_string();
         self
     }
 
@@ -943,10 +963,57 @@ impl Inner {
                     certificate: None,
                 });
         }
+        let mut access = self.node_access(headers, node_id, organization_id).await;
+        if access != Access::None {
+            let org = match organization_id {
+                "" => self.node_organization(node_id).await.unwrap_or_default(),
+                org => org.to_string(),
+            };
+            // Bearer credentials, static tokens and open nodes alike.
+            if self.node_certificates_required(&org).await {
+                access = Access::None;
+            }
+        }
         NodeAuth {
-            access: self.node_access(headers, node_id, organization_id).await,
+            access,
             certificate: None,
         }
+    }
+
+    /// Whether `org`'s nodes must present a certificate
+    /// (`organization.node_authentication: certificate` in its newest
+    /// published definition). When the definitions can not be read, it
+    /// answers yes: a bearer credential is refused rather than let through
+    /// an organization that may refuse it.
+    async fn node_certificates_required(&self, org: &str) -> bool {
+        if let Some(required) = self
+            .node_certificates_required
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(org)
+        {
+            return *required;
+        }
+        let published = match self.definitions.list(org).await {
+            Ok(list) => list.into_iter().find(|d| d.status == "published"),
+            Err(_) => return true,
+        };
+        let required = match published {
+            Some(published) => match self
+                .definitions
+                .get(org, published.definition_version)
+                .await
+            {
+                Ok(definition) => definitions::requires_node_certificates(&definition.document),
+                Err(_) => return true,
+            },
+            None => false,
+        };
+        self.node_certificates_required
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(org.to_string(), required);
+        required
     }
 
     /// A node's certificate (agentux ADR 0031): the handshake verified it
@@ -1285,7 +1352,17 @@ impl Inner {
         }
     }
 
-    /// Where nodes reach this server.
+    /// Where nodes reach this server: AGENTUX_COMMAND_NODE_URL, else
+    /// [`Self::base_url`].
+    fn node_url(&self, headers: &HeaderMap) -> String {
+        if !self.node_url.is_empty() {
+            return self.node_url.clone();
+        }
+        self.base_url(headers)
+    }
+
+    /// This server's own origin: AGENTUX_COMMAND_PUBLIC_URL, else the
+    /// request's host.
     fn base_url(&self, headers: &HeaderMap) -> String {
         if !self.public_url.is_empty() {
             return self.public_url.clone();
@@ -2689,6 +2766,13 @@ async fn message(State(s): AppState, peer: PeerInfo, headers: HeaderMap, body: B
             }
         }
     }
+    s.registry.authenticated(
+        &p.node_id,
+        auth.certificate.as_ref().map(|(_, held)| {
+            held.not_after
+                .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        }),
+    );
     let mut result = json!({"accepted": "true", "instanceId": s.instance});
     if let Some(accepted) = accepted_capabilities {
         result["acceptedCapabilities"] = json!(accepted);
@@ -3410,7 +3494,7 @@ async fn issue_tokens(State(s): AppState, headers: HeaderMap, body: Bytes) -> Re
         }
         _ => return error(StatusCode::BAD_REQUEST, "tokenVersion is 1 or 2"),
     };
-    let base = s.base_url(&headers);
+    let base = s.node_url(&headers);
     let (org, require_approval) = (request.organization_id.clone(), request.require_approval);
     if let Some(template) = &request.provision {
         if template.user.trim().is_empty() {
@@ -3460,7 +3544,7 @@ async fn issue_tokens(State(s): AppState, headers: HeaderMap, body: Bytes) -> Re
     let Some(template) = request.provision else {
         return reply(
             StatusCode::CREATED,
-            json!({"instanceId": s.instance, "tokens": tokens}),
+            json!({"instanceId": s.instance, "nodeUrl": base, "tokens": tokens}),
         );
     };
     let out: Vec<Value> = tokens
@@ -3472,7 +3556,7 @@ async fn issue_tokens(State(s): AppState, headers: HeaderMap, body: Bytes) -> Re
         .collect();
     reply(
         StatusCode::CREATED,
-        json!({"instanceId": s.instance, "tokens": out}),
+        json!({"instanceId": s.instance, "nodeUrl": base, "tokens": out}),
     )
 }
 
@@ -3615,6 +3699,12 @@ async fn projection(
                     }
                     if !n.signature_refused_at.is_empty() {
                         node["signatureRefusedAt"] = Value::String(n.signature_refused_at);
+                    }
+                    if !n.authentication.is_empty() {
+                        node["authentication"] = Value::String(n.authentication);
+                    }
+                    if !n.certificate_not_after.is_empty() {
+                        node["certificateNotAfter"] = Value::String(n.certificate_not_after);
                     }
                     if let Some(offset) = n.clock_offset_seconds {
                         node["clockOffsetSeconds"] = json!(offset);
@@ -4374,6 +4464,18 @@ async fn publish_definition(
         Ok(p) => p,
         Err(denied) => return *denied,
     };
+    // Requiring node certificates where Command issues none would lock
+    // every node out.
+    if s.node_ca.is_none()
+        && let Ok(draft) = s.definitions.get(&org, version).await
+        && definitions::requires_node_certificates(&draft.document)
+    {
+        return error(
+            StatusCode::CONFLICT,
+            "organization.node_authentication: certificate needs Command's node CA (AGENTUX_COMMAND_NODE_CA_KEY_FILE)",
+        );
+    }
+    let was_required = s.node_certificates_required(&org).await;
     let published = match s
         .definitions
         .publish_at(
@@ -4400,6 +4502,32 @@ async fn publish_definition(
         eprintln!(
             "agentux-command: definition {org} v{version} published, but its catalog was not assigned: {e}"
         );
+    }
+    let required = definitions::requires_node_certificates(&published.document);
+    s.node_certificates_required
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(org.clone(), required);
+    if required != was_required {
+        if required {
+            // Command connections opened with a bearer credential end;
+            // nodes with a certificate connect again with it.
+            for node in s.registry.list() {
+                if node.organization_id == org {
+                    s.hub.disconnect(&node.id);
+                }
+            }
+        }
+        s.audit(
+            &org,
+            "organization.node_authentication.changed",
+            &operator,
+            json!({
+                "nodeAuthentication": if required { "certificate" } else { "certificate-or-credential" },
+                "definitionVersion": version,
+            }),
+        )
+        .await;
     }
     s.changed.notify_waiters();
     reply(

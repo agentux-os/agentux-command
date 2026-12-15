@@ -353,3 +353,145 @@ async fn a_node_enrolled_before_gets_its_first_certificate_with_its_bearer_crede
     let (status, _) = server.hello(&node, Some(&key), "").await;
     assert_eq!(status, 202);
 }
+
+/// A definition for acme, with `node_authentication` when given.
+fn definition(node_authentication: Option<&str>) -> Value {
+    let mut organization = json!({"id": "acme", "name": "Acme"});
+    if let Some(value) = node_authentication {
+        organization["node_authentication"] = json!(value);
+    }
+    json!({"schema_version": "1.0", "organization": organization, "areas": [], "roles": [],
+        "missions": [], "workflows": [], "gates": [], "agents": [], "nodes": []})
+}
+
+/// Drafts `document` as version `version` and publishes it: the publish
+/// status and answer.
+async fn publish(app: &axum::Router, version: i64, document: Value) -> (StatusCode, Value) {
+    let (status, body) = call(
+        app,
+        "POST",
+        "/v1/organizations/acme/definitions",
+        "demo-leader",
+        Some(document),
+    )
+    .await;
+    assert!(status.is_success(), "{body}");
+    call(
+        app,
+        "POST",
+        &format!("/v1/organizations/acme/definitions/{version}/publish"),
+        "demo-leader",
+        None,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_organization_can_require_node_certificates() {
+    let server = start().await;
+    let mut key = NodeKey::new();
+    let (status, enrolled) = server
+        .post(
+            "/v1/enroll",
+            None,
+            "",
+            &json!({"token": server.token().await, "hostname": "new-node", "certificateRequest": key.request()}),
+        )
+        .await;
+    assert_eq!(status, 200, "{enrolled}");
+    key.take(&enrolled);
+    let node = enrolled["nodeId"].as_str().unwrap().to_string();
+    let secret = enrolled["nodeSecret"].as_str().unwrap().to_string();
+    let (_, old) = server
+        .post(
+            "/v1/enroll",
+            None,
+            "",
+            &json!({"token": server.token().await, "hostname": "old-node"}),
+        )
+        .await;
+    let (old_node, old_secret) = (
+        old["nodeId"].as_str().unwrap().to_string(),
+        old["nodeSecret"].as_str().unwrap().to_string(),
+    );
+    let (status, _) = server.hello(&old_node, None, &old_secret).await;
+    assert_eq!(status, 202, "bearer credentials before the setting");
+
+    // Only the one value.
+    let (status, _) = publish(&server.app, 1, definition(Some("sometimes"))).await;
+    assert!(
+        !status.is_success(),
+        "an unknown node_authentication is refused"
+    );
+
+    let (status, body) = publish(&server.app, 2, definition(Some("certificate"))).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, _) = server.hello(&old_node, None, &old_secret).await;
+    assert_eq!(status, 401, "a bearer credential is refused");
+    let (status, _) = server.hello(&node, None, &secret).await;
+    assert_eq!(status, 401, "even from a node that has a certificate");
+    let (status, _) = server.hello(&node, Some(&key), "").await;
+    assert_eq!(status, 202, "its certificate is accepted");
+
+    // The Office sees which nodes still use a credential, and when
+    // certificates expire.
+    let (status, projection) = call(
+        &server.app,
+        "GET",
+        "/v1/office/projection?organizationId=acme",
+        "demo-leader",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{projection}");
+    let shown = |id: &str| {
+        projection["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == id)
+            .cloned()
+            .unwrap_or_else(|| panic!("{id} in {projection}"))
+    };
+    let (new, old) = (shown(&node), shown(&old_node));
+    assert_eq!(new["authentication"], "certificate", "{new}");
+    assert!(
+        new["certificateNotAfter"].as_str().unwrap().ends_with('Z'),
+        "{new}"
+    );
+    assert_eq!(old["authentication"], "credential", "{old}");
+    assert!(old.get("certificateNotAfter").is_none(), "{old}");
+
+    // Taken back by the next publication.
+    let (status, _) = publish(&server.app, 3, definition(None)).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = server.hello(&old_node, None, &old_secret).await;
+    assert_eq!(status, 202);
+
+    let (_, events) = call(
+        &server.app,
+        "GET",
+        "/v1/organizations/acme/events?limit=200",
+        "demo-leader",
+        None,
+    )
+    .await;
+    let changes: Vec<&Value> = events["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["event"]["eventType"] == "organization.node_authentication.changed")
+        .map(|e| &e["event"]["data"]["nodeAuthentication"])
+        .collect();
+    assert_eq!(
+        changes,
+        [&json!("certificate"), &json!("certificate-or-credential")]
+    );
+}
+
+#[tokio::test]
+async fn requiring_node_certificates_needs_the_node_ca() {
+    let app = Handler::new().router();
+    let (status, body) = publish(&app, 1, definition(Some("certificate"))).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+}
