@@ -453,6 +453,10 @@ async fn an_organization_can_require_node_certificates() {
             .cloned()
             .unwrap_or_else(|| panic!("{id} in {projection}"))
     };
+    assert_eq!(
+        projection["nodeCertificates"],
+        json!({"issued": true, "required": true})
+    );
     let (new, old) = (shown(&node), shown(&old_node));
     assert_eq!(new["authentication"], "certificate", "{new}");
     assert!(

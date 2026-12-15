@@ -3714,10 +3714,14 @@ async fn projection(
                 })
                 .collect();
             office::with_nodes(&mut projection, nodes);
-            reply(
-                StatusCode::OK,
-                serde_json::to_value(projection).unwrap_or_default(),
-            )
+            let mut projection = serde_json::to_value(projection).unwrap_or_default();
+            // Whether nodes get certificates here, and whether this
+            // organization accepts nothing else (agentux ADR 0031).
+            projection["nodeCertificates"] = json!({
+                "issued": s.node_ca.is_some(),
+                "required": s.node_certificates_required(organization_id).await,
+            });
+            reply(StatusCode::OK, projection)
         }
         Ok(None) => error(StatusCode::NOT_FOUND, "projection_not_found"),
         Err(_) => error(StatusCode::SERVICE_UNAVAILABLE, "projection_unavailable"),
