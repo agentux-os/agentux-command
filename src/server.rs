@@ -122,6 +122,9 @@ struct Inner {
     /// (AGENTUX_COMMAND_NODE_URL, agentux ADR 0031): a host name a TLS
     /// terminator passes through to Command's own TLS.
     node_url: String,
+    /// Whether this server serves HTTPS itself: without `public_url`, its
+    /// origin is then `https://<host>`.
+    https: bool,
     /// Operators' service tokens (and, later, sessions).
     service_tokens: Arc<dyn ServiceTokens>,
     /// Accept the demo tokens (the demo server; development only).
@@ -232,6 +235,7 @@ impl Handler {
                 open_nodes: true,
                 public_url: String::new(),
                 node_url: String::new(),
+                https: false,
                 service_tokens: Arc::new(auth::MemoryTokens::default()),
                 demo_tokens: true,
                 sessions: Arc::new(auth::MemorySessions::default()),
@@ -481,6 +485,15 @@ impl Handler {
         self
     }
 
+    /// This server serves HTTPS itself (AGENTUX_COMMAND_TLS_CERT_FILE):
+    /// without a public URL, its origin is `https://` and the request's
+    /// host, for the same-origin check, the session cookie and the
+    /// addresses it gives nodes.
+    pub fn with_https(mut self) -> Self {
+        self.inner.https = true;
+        self
+    }
+
     /// The address nodes use when it is not the public one
     /// (AGENTUX_COMMAND_NODE_URL): enrollment tokens' instructions and
     /// provision files name it.
@@ -674,11 +687,28 @@ impl Handler {
                 state.clone(),
                 same_origin,
             ))
+            .layer(axum::middleware::map_request(host_from_authority))
             .with_state(state)
     }
 }
 
 type AppState = State<Arc<Inner>>;
+
+/// An HTTP/2 request names its host in `:authority`, which arrives as the
+/// URI's authority, not as a `Host` header: it becomes one, so that what
+/// reads the host (the origin check, the addresses given to nodes) sees it
+/// whatever the protocol.
+async fn host_from_authority(mut request: Request) -> Request {
+    if !request.headers().contains_key(header::HOST)
+        && let Some(value) = request
+            .uri()
+            .authority()
+            .and_then(|authority| header::HeaderValue::from_str(authority.as_str()).ok())
+    {
+        request.headers_mut().insert(header::HOST, value);
+    }
+    request
+}
 
 async fn track_request(
     State(metrics): State<Arc<Metrics>>,
@@ -1376,7 +1406,8 @@ impl Inner {
             .get(header::HOST)
             .and_then(|value| value.to_str().ok())
             .unwrap_or("");
-        format!("http://{host}")
+        let scheme = if self.https { "https" } else { "http" };
+        format!("{scheme}://{host}")
     }
 }
 

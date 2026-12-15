@@ -771,6 +771,55 @@ async fn tokens_name_the_nodes_address_when_it_is_another() {
 }
 
 #[tokio::test]
+async fn a_server_serving_https_itself_names_its_https_origin() {
+    // Without AGENTUX_COMMAND_PUBLIC_URL, from the request's host.
+    let app = Handler::new().with_https().router();
+    let response = tower::ServiceExt::oneshot(
+        app.clone(),
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/enrollment-tokens")
+            .header("host", "command.acme.org:8443")
+            .header("authorization", "Bearer demo-leader")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"organizationId": "acme"}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let issued: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(issued["nodeUrl"], "https://command.acme.org:8443");
+
+    // In HTTP/2 the host comes as the URI's authority, without a Host header.
+    let response = tower::ServiceExt::oneshot(
+        app.clone(),
+        axum::http::Request::builder()
+            .method("POST")
+            .uri("https://command.acme.org:8443/v1/enrollment-tokens")
+            .version(axum::http::Version::HTTP_2)
+            .header("authorization", "Bearer demo-leader")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({"organizationId": "acme"}).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let issued: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(issued["nodeUrl"], "https://command.acme.org:8443");
+}
+
+#[tokio::test]
 async fn the_node_list_needs_an_operator() {
     let app = Handler::new().router();
     for token in ["", "not-a-token"] {
