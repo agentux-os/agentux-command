@@ -209,6 +209,29 @@ async fn run() -> Result<(), String> {
             handler = handler.with_command_keys(keys);
         }
     }
+    // The node CA's key (agentux ADR 0031): Command issues node
+    // certificates, and with its own TLS asks nodes for them.
+    let ca_key = env("AGENTUX_COMMAND_NODE_CA_KEY_FILE");
+    let node_ca = if ca_key.is_empty() {
+        None
+    } else {
+        let certificate = env("AGENTUX_COMMAND_NODE_CA_CERTIFICATE_FILE");
+        if certificate.is_empty() {
+            return Err(
+                "AGENTUX_COMMAND_NODE_CA_KEY_FILE needs AGENTUX_COMMAND_NODE_CA_CERTIFICATE_FILE"
+                    .into(),
+            );
+        }
+        let ca = agentux_command::keys::NodeCa::read(
+            std::path::Path::new(&ca_key),
+            std::path::Path::new(&certificate),
+        )
+        .map_err(|e| format!("the node CA: {e}"))?;
+        let certificate = ca.certificate().to_vec();
+        handler = handler.with_node_ca(ca);
+        eprintln!("issuing node certificates");
+        Some(certificate)
+    };
     if let Some(provider) = oidc_from_env(&public_url)? {
         eprintln!(
             "operators sign in with {}",
@@ -313,14 +336,21 @@ async fn run() -> Result<(), String> {
     match tls {
         Some(cert) => {
             eprintln!("agentux-command listening on {address} (HTTPS, X25519MLKEM768 preferred)");
-            let listener = agentux_command::tls::TlsListener::new(
+            let config = match &node_ca {
+                Some(ca) => {
+                    eprintln!("nodes may authenticate with their certificates");
+                    agentux_command::tls::server_config_with_nodes(cert, ca)?
+                }
+                None => agentux_command::tls::server_config(cert),
+            };
+            let listener = agentux_command::tls::TlsListener::new(listener, config);
+            axum::serve(
                 listener,
-                agentux_command::tls::server_config(cert),
-            );
-            axum::serve(listener, router)
-                .with_graceful_shutdown(shutdown())
-                .await
-                .map_err(|e| e.to_string())
+                router.into_make_service_with_connect_info::<agentux_command::tls::Peer>(),
+            )
+            .with_graceful_shutdown(shutdown())
+            .await
+            .map_err(|e| e.to_string())
         }
         None => {
             eprintln!("agentux-command listening on {address}");

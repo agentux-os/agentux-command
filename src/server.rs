@@ -23,11 +23,15 @@ use subtle::ConstantTimeEq;
 use crate::a2a;
 use crate::auth::{self, DemoTokens, Principal, ServiceTokens, Sessions};
 use crate::catalogs;
+use crate::certificates;
 use crate::channel::{Hub, SendError};
 use crate::definitions::{self, Actor};
 use crate::oidc::{self, Oidc};
 use auxp::enrollment;
 use auxp::provision::{CommandJoin, Provision};
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use sha2::{Digest as _, Sha256};
 
 use crate::enroll::{self, TokenRequest};
 use crate::metrics::Metrics;
@@ -66,11 +70,14 @@ fn negotiate_node_capabilities(
     offered: &[String],
     durable_node_store: bool,
     signs: bool,
+    issues: bool,
 ) -> Vec<String> {
     let signatures = [auxp::signature::CAPABILITY];
+    let certificates = [auxp::certificate::CAPABILITY];
     let mut accepted: Vec<String> = SUPPORTED_NODE_CAPABILITIES
         .iter()
         .chain(signatures.iter().filter(|_| signs))
+        .chain(certificates.iter().filter(|_| issues))
         .filter(|supported| {
             let durable_only = **supported == EVENT_REPLAY_CAPABILITY
                 || **supported == SNAPSHOT_CHECKPOINT_CAPABILITY
@@ -155,6 +162,12 @@ struct Inner {
     /// 0031, agentux-protocol ADR 0022). Without them Command signs nothing
     /// and issues `auxe1_` tokens.
     command_keys: Option<Arc<crate::keys::Signing>>,
+    /// The node CA with its key (agentux ADR 0031): Command issues node
+    /// certificates at enrollment and renewal. Without it, nodes keep their
+    /// bearer credentials.
+    node_ca: Option<Arc<crate::keys::NodeCa>>,
+    /// Held around each decision on a node's certificate record.
+    certificate_decisions: tokio::sync::Mutex<()>,
     /// Process-local low-cardinality HTTP metrics.
     metrics: Arc<Metrics>,
     /// Dedicated scrape bearer token; absent means the endpoint is disabled.
@@ -229,6 +242,8 @@ impl Handler {
                 sonar_reports: Arc::new(sonar_reports::Memory::default()),
                 sonar_unlock_keys: None,
                 command_keys: None,
+                node_ca: None,
+                certificate_decisions: tokio::sync::Mutex::new(()),
                 metrics: Arc::new(Metrics::default()),
                 metrics_token: None,
                 event_sink_configured: false,
@@ -351,6 +366,13 @@ impl Handler {
     /// and issues `auxe2_` tokens carrying the keys' trust anchor.
     pub fn with_command_keys(mut self, keys: crate::keys::Signing) -> Self {
         self.inner.command_keys = Some(Arc::new(keys));
+        self
+    }
+
+    /// Issues node certificates with `ca` (agentux ADR 0031,
+    /// agentux-protocol ADR 0023).
+    pub fn with_node_ca(mut self, ca: crate::keys::NodeCa) -> Self {
+        self.inner.node_ca = Some(Arc::new(ca));
         self
     }
 
@@ -741,6 +763,60 @@ enum Access {
     /// Enrolled, waiting for an operator's approval.
     Pending,
     Full,
+    /// The node's previous certificate, past its hour: it may only renew
+    /// with the pending request (agentux ADR 0031).
+    RenewOnly,
+}
+
+/// How a node authenticated a request.
+struct NodeAuth {
+    access: Access,
+    /// The certificate it presented and what it is to the node's record;
+    /// `None` for a bearer credential.
+    certificate: Option<(certificates::Standing, certificates::Held)>,
+}
+
+/// The node identity and the certificate in a verified client certificate.
+fn presented_certificate(
+    der: &[u8],
+) -> Result<(auxp::certificate::NodeIdentity, certificates::Held), String> {
+    use x509_parser::prelude::*;
+    let (_, certificate) =
+        X509Certificate::from_der(der).map_err(|e| format!("not a certificate: {e}"))?;
+    let names = certificate
+        .subject_alternative_name()
+        .map_err(|e| e.to_string())?
+        .ok_or("no subject alternative name")?;
+    let uris: Vec<&str> = names
+        .value
+        .general_names
+        .iter()
+        .filter_map(|name| match name {
+            GeneralName::URI(uri) => Some(*uri),
+            _ => None,
+        })
+        .collect();
+    let [uri] = uris.as_slice() else {
+        return Err("a node certificate names exactly one URI".into());
+    };
+    let identity = auxp::certificate::parse_node_uri(uri).ok_or("not a node URI")?;
+    let time = |t: ASN1Time| chrono::DateTime::from_timestamp(t.timestamp(), 0).unwrap_or_default();
+    Ok((
+        identity,
+        certificates::Held {
+            serial: hex::encode(certificate.raw_serial()),
+            issued_at: time(certificate.validity().not_before),
+            not_after: time(certificate.validity().not_after),
+        },
+    ))
+}
+
+type PeerInfo = Option<axum::Extension<axum::extract::ConnectInfo<crate::tls::Peer>>>;
+
+fn peer_certificate(peer: &PeerInfo) -> Option<&[u8]> {
+    peer.as_ref()
+        .and_then(|peer| peer.0.0.certificate.as_deref())
+        .map(Vec::as_slice)
 }
 
 impl Inner {
@@ -849,6 +925,87 @@ impl Inner {
             .map(|c| c.organization_id)
     }
 
+    /// Authenticates a node: by its verified client certificate when it
+    /// presents one, otherwise by its bearer token.
+    async fn node_auth(
+        &self,
+        headers: &HeaderMap,
+        certificate: Option<&[u8]>,
+        node_id: &str,
+        organization_id: &str,
+    ) -> NodeAuth {
+        if let Some(der) = certificate {
+            return self
+                .certificate_access(der, node_id, organization_id)
+                .await
+                .unwrap_or(NodeAuth {
+                    access: Access::None,
+                    certificate: None,
+                });
+        }
+        NodeAuth {
+            access: self.node_access(headers, node_id, organization_id).await,
+            certificate: None,
+        }
+    }
+
+    /// A node's certificate (agentux ADR 0031): the handshake verified it
+    /// was issued by the node CA; here it must name this Command and the
+    /// node, the node must be enrolled and not revoked, and the certificate
+    /// must be its current one (or the previous one while a renewal
+    /// completes). `None` refuses it.
+    async fn certificate_access(
+        &self,
+        der: &[u8],
+        node_id: &str,
+        organization_id: &str,
+    ) -> Option<NodeAuth> {
+        let (identity, held) = presented_certificate(der).ok()?;
+        if identity.instance_id != self.instance || identity.node_id != node_id {
+            return None;
+        }
+        let credential = self
+            .enroll
+            .credentials()
+            .await
+            .ok()?
+            .into_iter()
+            .find(|c| c.node_id == node_id)?;
+        if credential.organization_id != identity.organization_id
+            || (!organization_id.is_empty() && credential.organization_id != organization_id)
+            || credential.revoked_at.is_some()
+        {
+            return None;
+        }
+        let _deciding = self.certificate_decisions.lock().await;
+        let record = self
+            .enroll
+            .certificate_record(node_id)
+            .await
+            .ok()?
+            .unwrap_or_default();
+        let now = Utc::now();
+        let standing = record.standing(&held.serial, held.issued_at, now);
+        if standing == certificates::Standing::Refused {
+            return None;
+        }
+        if let Some(updated) = record.connected(standing, &held) {
+            self.enroll
+                .set_certificate_record(node_id, &updated, now)
+                .await
+                .ok()?;
+        }
+        let access = match standing {
+            certificates::Standing::RenewOnly => Access::RenewOnly,
+            _ if !credential.approved => Access::Pending,
+            _ => Access::Full,
+        };
+        Some(NodeAuth {
+            access,
+            certificate: Some((standing, held)),
+        })
+    }
+
     /// Checks the node's bearer token: its enrollment credential (bound to
     /// its organization), a static token, or, on the demo server only, none.
     async fn node_access(
@@ -913,6 +1070,7 @@ impl Inner {
                         &p.capabilities,
                         self.database.is_some(),
                         self.command_keys.is_some(),
+                        self.node_ca.is_some(),
                     )
                 }),
                 capabilities: Some(p.capabilities),
@@ -2411,7 +2569,7 @@ async fn recover_node_run_snapshots(state: Arc<Inner>, organization_id: String, 
     );
 }
 
-async fn message(State(s): AppState, headers: HeaderMap, body: Bytes) -> Response {
+async fn message(State(s): AppState, peer: PeerInfo, headers: HeaderMap, body: Bytes) -> Response {
     if body.len() > MESSAGE_LIMIT {
         return error(StatusCode::BAD_REQUEST, "the message is too large");
     }
@@ -2421,11 +2579,27 @@ async fn message(State(s): AppState, headers: HeaderMap, body: Bytes) -> Respons
     };
     let p = &message.params;
     let mut accepted_capabilities = None;
-    match s
-        .node_access(&headers, &p.node_id, &p.organization_id)
-        .await
+    let auth = s
+        .node_auth(
+            &headers,
+            peer_certificate(&peer),
+            &p.node_id,
+            &p.organization_id,
+        )
+        .await;
+    if message.method == auxp::certificate::RENEW
+        && matches!(auth.access, Access::Full | Access::RenewOnly)
     {
+        return renew_certificate(&s, &message, &body, auth.certificate).await;
+    }
+    match auth.access {
         Access::None => return error(StatusCode::UNAUTHORIZED, "unknown node or token"),
+        Access::RenewOnly => {
+            return error(
+                StatusCode::UNAUTHORIZED,
+                "this certificate was replaced: renew with the pending request",
+            );
+        }
         Access::Pending => {
             // Until an operator approves it, a node may only say it exists.
             if message.method != "node.hello" && message.method != "node.heartbeat" {
@@ -2469,6 +2643,7 @@ async fn message(State(s): AppState, headers: HeaderMap, body: Bytes) -> Respons
                     &p.capabilities,
                     s.database.is_some(),
                     s.command_keys.is_some(),
+                    s.node_ca.is_some(),
                 ));
             }
             if message.method == "node.hello" {
@@ -2524,6 +2699,146 @@ async fn message(State(s): AppState, headers: HeaderMap, body: Bytes) -> Respons
     )
 }
 
+/// `node.certificate.renew` (agentux-protocol ADR 0023): the pending
+/// request gets its certificate again; otherwise a node with its current
+/// certificate, or with its bearer credential during the migration, gets a
+/// new one for the request's key, which becomes current. The previous
+/// certificate presented with another request is refused and audited.
+async fn renew_certificate(
+    s: &Arc<Inner>,
+    message: &protocol::Message,
+    body: &[u8],
+    presented: Option<(certificates::Standing, certificates::Held)>,
+) -> Response {
+    let p = &message.params;
+    let refuse = |reason: &str, detail: &str| {
+        reply(
+            StatusCode::OK,
+            json!({"jsonrpc": "2.0", "id": message.id, "error": {
+                "code": -32602, "message": reason, "data": {"reason": reason, "detail": detail}}}),
+        )
+    };
+    let Some(ca) = s.node_ca.clone() else {
+        return refuse(
+            auxp::certificate::REASON_RENEWAL_REFUSED,
+            "this Command issues no certificates",
+        );
+    };
+    if !node_accepted(
+        s,
+        &p.organization_id,
+        &p.node_id,
+        auxp::certificate::CAPABILITY,
+    ) {
+        return refuse(
+            auxp::certificate::REASON_RENEWAL_REFUSED,
+            "node.certificates.v1 was not negotiated",
+        );
+    }
+    let request = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| {
+            v["params"]["certificateRequest"]
+                .as_str()
+                .map(str::to_string)
+        })
+        .and_then(|r| URL_SAFE_NO_PAD.decode(r).ok());
+    let Some(request) = request else {
+        return refuse(
+            auxp::certificate::REASON_REQUEST_INVALID,
+            "certificateRequest is not base64url",
+        );
+    };
+    let request_sha256 = hex::encode(Sha256::digest(&request));
+    let proof = match &presented {
+        Some((standing, _)) => certificates::Proof::Certificate(*standing),
+        None => certificates::Proof::Bearer,
+    };
+    let _deciding = s.certificate_decisions.lock().await;
+    let record = match s.enroll.certificate_record(&p.node_id).await {
+        Ok(record) => record.unwrap_or_default(),
+        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    };
+    let answer = |certificate: &str, not_after: chrono::DateTime<Utc>| {
+        reply(
+            StatusCode::OK,
+            json!({"jsonrpc": "2.0", "id": message.id, "result": {
+                "certificate": certificate,
+                "certificateNotAfter": not_after.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+            }}),
+        )
+    };
+    match record.renewal(proof, &request_sha256) {
+        Ok(Some(pending)) => return answer(&pending.certificate, pending.not_after),
+        Ok(None) => {}
+        Err(refusal) => {
+            if refusal == certificates::Refusal::NotThePendingRequest {
+                s.audit_as(
+                    &p.organization_id,
+                    "node.certificate.refused",
+                    definitions::Actor {
+                        kind: "node".into(),
+                        id: p.node_id.clone(),
+                    },
+                    json!({"nodeId": p.node_id, "reason": "the previous certificate asked for a new request",
+                           "serial": presented.as_ref().map(|(_, held)| held.serial.clone())}),
+                )
+                .await;
+            }
+            return refuse(
+                auxp::certificate::REASON_RENEWAL_REFUSED,
+                "this certificate may not renew with this request",
+            );
+        }
+    }
+    let Some(uri) = auxp::certificate::node_uri(&s.instance, &p.organization_id, &p.node_id) else {
+        return refuse(
+            auxp::certificate::REASON_RENEWAL_REFUSED,
+            "no identity for this node",
+        );
+    };
+    let now = Utc::now();
+    let issued = match ca.issue(&request, &uri, now) {
+        Ok(issued) => issued,
+        Err(e) => return refuse(auxp::certificate::REASON_REQUEST_INVALID, &e),
+    };
+    let certificate = URL_SAFE_NO_PAD.encode(&issued.der);
+    let held = certificates::Held {
+        serial: issued.serial.clone(),
+        issued_at: issued.not_before,
+        not_after: issued.not_after,
+    };
+    let renewed = record.renewed(
+        presented.as_ref().map(|(_, held)| held),
+        held,
+        certificates::Pending {
+            request_sha256,
+            certificate: certificate.clone(),
+            not_after: issued.not_after,
+        },
+        now,
+    );
+    if let Err(e) = s
+        .enroll
+        .set_certificate_record(&p.node_id, &renewed, now)
+        .await
+    {
+        return error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string());
+    }
+    s.audit_as(
+        &p.organization_id,
+        "node.certificate.issued",
+        definitions::Actor {
+            kind: "service".into(),
+            id: "agentux-command".into(),
+        },
+        json!({"nodeId": p.node_id, "serial": issued.serial, "notAfter": issued.not_after,
+               "by": if presented.is_some() { "renewal" } else { "bearer" }}),
+    )
+    .await;
+    answer(&certificate, issued.not_after)
+}
+
 #[derive(Deserialize)]
 struct ConnectQuery {
     #[serde(rename = "nodeId", default)]
@@ -2533,6 +2848,7 @@ struct ConnectQuery {
 /// Accepts a node's command connection.
 async fn connect(
     State(s): AppState,
+    peer: PeerInfo,
     Query(query): Query<ConnectQuery>,
     headers: HeaderMap,
     upgrade: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
@@ -2544,8 +2860,19 @@ async fn connect(
     let Some(organization_id) = s.node_organization(&node_id).await else {
         return error(StatusCode::UNAUTHORIZED, "unknown node or token");
     };
-    match s.node_access(&headers, &node_id, &organization_id).await {
-        Access::None => return error(StatusCode::UNAUTHORIZED, "unknown node or token"),
+    match s
+        .node_auth(
+            &headers,
+            peer_certificate(&peer),
+            &node_id,
+            &organization_id,
+        )
+        .await
+        .access
+    {
+        Access::None | Access::RenewOnly => {
+            return error(StatusCode::UNAUTHORIZED, "unknown node or token");
+        }
         Access::Pending => {
             return error(
                 StatusCode::FORBIDDEN,
@@ -2832,6 +3159,50 @@ async fn within_resend_window(
     Ok(())
 }
 
+/// Issues an enrolled node its certificate and makes it the only one the
+/// node may connect with: a node id enrolled again refuses the old node's
+/// certificate at once (agentux ADR 0031).
+async fn enrollment_certificate(
+    s: &Arc<Inner>,
+    ca: &crate::keys::NodeCa,
+    request: &[u8],
+    credential: &enroll::Credential,
+) -> Result<crate::keys::Issued, String> {
+    let uri = auxp::certificate::node_uri(
+        &s.instance,
+        &credential.organization_id,
+        &credential.node_id,
+    )
+    .ok_or("no identity for this node")?;
+    let now = Utc::now();
+    let issued = ca.issue(request, &uri, now)?;
+    let _deciding = s.certificate_decisions.lock().await;
+    s.enroll
+        .set_certificate_record(
+            &credential.node_id,
+            &certificates::Record::enrolled(certificates::Held {
+                serial: issued.serial.clone(),
+                issued_at: issued.not_before,
+                not_after: issued.not_after,
+            }),
+            now,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    s.audit_as(
+        &credential.organization_id,
+        "node.certificate.issued",
+        definitions::Actor {
+            kind: "service".into(),
+            id: "agentux-command".into(),
+        },
+        json!({"nodeId": credential.node_id, "serial": issued.serial,
+               "notAfter": issued.not_after, "by": "enrollment"}),
+    )
+    .await;
+    Ok(issued)
+}
+
 /// Trades an enrollment token for the node's credential.
 async fn redeem(State(s): AppState, body: Bytes) -> Response {
     // The protocol's redemption: nodeName and hostname may be null.
@@ -2851,12 +3222,65 @@ async fn redeem(State(s): AppState, body: Bytes) -> Response {
             "the token carries a trust anchor this Command does not hold; issue a new token",
         );
     }
+    // A certificate request is checked before the token is spent
+    // (agentux-protocol ADR 0023). A Command without its CA ignores it.
+    let certificate_request = match (&request.certificate_request, &s.node_ca) {
+        (Some(encoded), Some(_)) => match URL_SAFE_NO_PAD
+            .decode(encoded)
+            .map_err(|e| e.to_string())
+            .and_then(|der| crate::keys::check_request(&der).map(|_| der))
+        {
+            Ok(der) => Some(der),
+            Err(detail) => {
+                return reply(
+                    StatusCode::BAD_REQUEST,
+                    json!({"error": auxp::certificate::REASON_REQUEST_INVALID, "detail": detail}),
+                );
+            }
+        },
+        _ => None,
+    };
     match s
         .enroll
         .redeem(&request.token, &node_name, &hostname, Utc::now())
         .await
     {
         Ok(r) => {
+            let certificate = match (certificate_request, &s.node_ca) {
+                (Some(der), Some(ca)) => {
+                    match enrollment_certificate(&s, ca, &der, &r.credential).await {
+                        Ok(issued) => Some(issued),
+                        Err(e) => {
+                            eprintln!(
+                                "agentux-command: no certificate for node {}: {e}",
+                                r.credential.node_id
+                            );
+                            None
+                        }
+                    }
+                }
+                _ => None,
+            };
+            if certificate.is_none() && s.node_ca.is_some() {
+                // Enrolled without a certificate: the node id's previous
+                // holder's certificate is refused from now on.
+                let now = Utc::now();
+                let _deciding = s.certificate_decisions.lock().await;
+                if let Err(e) = s
+                    .enroll
+                    .set_certificate_record(
+                        &r.credential.node_id,
+                        &certificates::Record::enrolled_without_certificate(now),
+                        now,
+                    )
+                    .await
+                {
+                    eprintln!(
+                        "agentux-command: cannot reset the certificates of node {}: {e}",
+                        r.credential.node_id
+                    );
+                }
+            }
             let enrolled = enrollment::Enrolled {
                 instance_id: s.instance.clone(),
                 organization_id: r.credential.organization_id,
@@ -2870,6 +3294,14 @@ async fn redeem(State(s): AppState, body: Bytes) -> Response {
                     .as_deref()
                     .map(|keys| keys.trust().clone())
                     .unwrap_or_default(),
+                certificate: certificate
+                    .as_ref()
+                    .map(|issued| URL_SAFE_NO_PAD.encode(&issued.der)),
+                certificate_not_after: certificate.as_ref().map(|issued| {
+                    issued
+                        .not_after
+                        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                }),
             };
             reply(
                 StatusCode::OK,

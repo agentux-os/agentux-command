@@ -8,6 +8,7 @@
 pub mod a2a;
 pub mod auth;
 pub mod catalogs;
+pub mod certificates;
 pub mod channel;
 pub mod definitions;
 pub mod delegation;

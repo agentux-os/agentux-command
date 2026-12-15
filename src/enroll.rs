@@ -148,6 +148,18 @@ pub trait Store: Send + Sync {
     async fn credentials(&self) -> Result<Vec<Credential>, Error>;
     async fn approve(&self, node_id: &str, now: DateTime<Utc>) -> Result<(), Error>;
     async fn revoke(&self, node_id: &str, now: DateTime<Utc>) -> Result<(), Error>;
+    /// The node's certificates (agentux ADR 0031), if it ever had one.
+    async fn certificate_record(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<crate::certificates::Record>, Error>;
+    /// Replaces the node's certificate record.
+    async fn set_certificate_record(
+        &self,
+        node_id: &str,
+        record: &crate::certificates::Record,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error>;
 }
 
 /// `cmd-` and 16 hex digits.
@@ -285,6 +297,7 @@ struct MemoryState {
     nodes: HashMap<String, Credential>,
     /// Node id to its secret's hash.
     secrets: HashMap<String, String>,
+    certificates: HashMap<String, crate::certificates::Record>,
 }
 
 impl Memory {
@@ -420,6 +433,25 @@ impl Store for Memory {
         let mut state = self.lock();
         let credential = state.nodes.get_mut(node_id).ok_or(Error::UnknownNode)?;
         credential.revoked_at = Some(now);
+        Ok(())
+    }
+
+    async fn certificate_record(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<crate::certificates::Record>, Error> {
+        Ok(self.lock().certificates.get(node_id).cloned())
+    }
+
+    async fn set_certificate_record(
+        &self,
+        node_id: &str,
+        record: &crate::certificates::Record,
+        _now: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        self.lock()
+            .certificates
+            .insert(node_id.to_string(), record.clone());
         Ok(())
     }
 }
@@ -641,6 +673,41 @@ impl Store for Postgres {
         } else {
             Ok(())
         }
+    }
+    async fn certificate_record(
+        &self,
+        node_id: &str,
+    ) -> Result<Option<crate::certificates::Record>, Error> {
+        let client = self.pool.get().await?;
+        let row = client
+            .query_opt(
+                "SELECT record FROM node_certificates WHERE node_id = $1",
+                &[&node_id],
+            )
+            .await?;
+        row.map(|row| {
+            serde_json::from_value(row.get::<_, serde_json::Value>(0))
+                .map_err(|e| Error::Storage(format!("node certificate record: {e}")))
+        })
+        .transpose()
+    }
+
+    async fn set_certificate_record(
+        &self,
+        node_id: &str,
+        record: &crate::certificates::Record,
+        now: DateTime<Utc>,
+    ) -> Result<(), Error> {
+        let client = self.pool.get().await?;
+        let record = serde_json::to_value(record).map_err(|e| Error::Storage(e.to_string()))?;
+        client
+            .execute(
+                "INSERT INTO node_certificates (node_id, record, updated_at) VALUES ($1, $2, $3) \
+                 ON CONFLICT (node_id) DO UPDATE SET record = EXCLUDED.record, updated_at = EXCLUDED.updated_at",
+                &[&node_id, &record, &now],
+            )
+            .await?;
+        Ok(())
     }
 }
 

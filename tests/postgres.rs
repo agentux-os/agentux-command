@@ -2584,3 +2584,47 @@ async fn a_signed_command_id_is_not_sent_again_after_the_resend_window() {
         .get(0);
     assert_eq!(recorded, 1);
 }
+
+#[tokio::test]
+async fn a_nodes_certificate_record_survives_in_the_database() {
+    use agentux_command::certificates::{Held, Pending, Record};
+    use agentux_command::enroll::{self, Store as _};
+    let Some((_, pool, ..)) = store().await else {
+        return;
+    };
+    let store = enroll::Postgres::new(pool);
+    assert_eq!(store.certificate_record("node-01").await.unwrap(), None);
+    let now = chrono::DateTime::from_timestamp(chrono::Utc::now().timestamp(), 0).unwrap();
+    let held = |serial: &str| Held {
+        serial: serial.into(),
+        issued_at: now,
+        not_after: now + chrono::TimeDelta::days(30),
+    };
+    let first = Record::enrolled(held("aa"));
+    store
+        .set_certificate_record("node-01", &first, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.certificate_record("node-01").await.unwrap(),
+        Some(first.clone())
+    );
+    let renewed = first.renewed(
+        Some(&held("aa")),
+        held("bb"),
+        Pending {
+            request_sha256: "ff".repeat(32),
+            certificate: "MIIB".into(),
+            not_after: now + chrono::TimeDelta::days(30),
+        },
+        now,
+    );
+    store
+        .set_certificate_record("node-01", &renewed, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.certificate_record("node-01").await.unwrap(),
+        Some(renewed)
+    );
+}
