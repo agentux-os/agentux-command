@@ -344,6 +344,9 @@ async fn run() -> Result<(), String> {
     let listener = tokio::net::TcpListener::bind(&address)
         .await
         .map_err(|e| format!("listen on {address}: {e}"))?;
+    if tls.is_some() {
+        handler = handler.with_https();
+    }
     let router = handler.router();
     match tls {
         Some(cert) => {

@@ -95,3 +95,47 @@ fn a_certificate_without_its_key_is_refused_at_start() {
         .unwrap_err();
     assert!(err.contains("missing.pem"), "{err}");
 }
+
+/// Command offers HTTP/2 in ALPN, so a client that picks it (browsers,
+/// curl, the Quadlet's health check) must be answered in HTTP/2: the server
+/// answers the connection preface with its SETTINGS frame.
+#[tokio::test]
+async fn a_client_that_negotiates_http2_is_answered_in_http2() {
+    let dir = tempfile::tempdir().unwrap();
+    let certificate = issue(dir.path());
+    let cert = Arc::new(
+        ReloadingCert::load(dir.path().join("cert.pem"), dir.path().join("key.pem")).unwrap(),
+    );
+    let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let router = Router::new().route("/livez", get(|| async { "ok" }));
+    tokio::spawn(async move {
+        axum::serve(TlsListener::new(tcp, server_config(cert)), router)
+            .await
+            .unwrap();
+    });
+
+    let mut roots = RootCertStore::empty();
+    roots.add(certificate).unwrap();
+    let mut config = client_config_with(roots);
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let tcp = TcpStream::connect(addr).await.unwrap();
+    let mut tls = TlsConnector::from(Arc::new(config))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    assert_eq!(tls.get_ref().1.alpn_protocol(), Some(&b"h2"[..]));
+    // The preface, then an empty SETTINGS frame (length 0, type 4).
+    tls.write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\x00\x00\x00\x04\x00\x00\x00\x00\x00")
+        .await
+        .unwrap();
+    let mut header = [0u8; 9];
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tls.read_exact(&mut header),
+    )
+    .await
+    .expect("an answer within 5 s")
+    .expect("the server answers instead of closing");
+    assert_eq!(header[3], 0x4, "a SETTINGS frame first: {header:?}");
+}

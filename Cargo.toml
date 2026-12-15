@@ -14,7 +14,7 @@ async-trait = "0.1"
 # Command's own keys (src/keys.rs): Ed25519, PBKDF2 and AES-GCM.
 aws-lc-rs = "1.19"
 base64 = "0.22"
-axum = { version = "0.8", features = ["ws"] }
+axum = { version = "0.8", features = ["ws", "http2"] }
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
 # Quiet hours of notification routes, in the organization's time zone.
 chrono-tz = { version = "0.10.4", default-features = false }
