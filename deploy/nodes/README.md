@@ -51,8 +51,10 @@ Prerequisites on the host:
 
    ```sh
    systemctl daemon-reload
-   systemctl enable --now agentux-node@worker-1.service agentux-node@worker-2.service
+   systemctl start agentux-node@worker-1.service agentux-node@worker-2.service
    ```
+
+   Quadlet generates these units, so `systemctl enable` refuses them. A node with a drop-in starts at boot; to stop that, remove its drop-in directory.
 
 5. After first boot enrolls successfully, remove the spent single-use enrollment secret(s) and `Secret=` line from each drop-in.
 
