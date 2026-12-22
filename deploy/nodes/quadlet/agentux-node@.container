@@ -20,9 +20,10 @@ ReadOnly=true
 Tmpfs=/tmp:rw,nosuid,nodev
 Tmpfs=/var/tmp:rw,nosuid,nodev
 Tmpfs=/run:rw,nosuid,nodev
-# Uncomment only if the container runtime does not expose /dev/net/tun to
-# rootless pasta by default:
-#AddDevice=/dev/net/tun
+# The agent sandbox inside (ADR 0024): bwrap mounts a /proc of its own, which
+# the kernel refuses while parts of this one are masked, and pasta needs tun.
+Unmask=/proc/*
+AddDevice=/dev/net/tun
 
 # Persistent state volume: node.json, gateway.json, gateway-answers/,
 # gateway-pending.json, organization-catalog.json, agentuxd.db, artifacts/, src/.
@@ -30,8 +31,9 @@ Volume=agentux-node-%i:/var/lib/agentux-node:Z
 # Hardcoded policy path read by both agentux-gateway and agentuxd.
 Volume=/var/lib/agentux/nodes/node-policy.yaml:/etc/agentux/node-policy.yaml:ro,Z
 
+# Settings of one node go in its drop-in (Environment=, or EnvironmentFile= of
+# a file that exists): Quadlet has no optional files, systemd's `-` prefix.
 EnvironmentFile=/var/lib/agentux/nodes/node.env
-EnvironmentFile=-/var/lib/agentux/nodes/node-%i.env
 Environment=AGENTUX_NODE_ID=node-%i
 Environment=AGENTUX_NODE_KIND=autonomous_container
 Environment=AGENTUX_NODE_MAX_ACTIVE_RUNS=2

@@ -259,7 +259,7 @@ unset service_token
 printf '\nNext steps:\n'
 printf '  1. systemctl daemon-reload\n'
 for name in "${provisioned[@]}"; do
-    printf '  2. systemctl enable --now agentux-node@%s.service\n' "$name"
+    printf '  2. systemctl start agentux-node@%s.service\n' "$name"
 done
 printf '  3. After first boot enrolls successfully, remove the single-use enrollment secret(s)\n'
 printf '     and their Secret= line from the drop-in(s):\n'
