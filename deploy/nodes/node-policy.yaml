@@ -1,0 +1,18 @@
+# Headless autonomous node policy (ADR 0032).
+# Copy to /var/lib/agentux/nodes/node-policy.yaml (mode 0644, owned by root).
+#
+# - `run.start: allow` permits Command to dispatch runs without an interactive
+#   operator at the node.
+# - `catalog.apply` stays `confirm` by default because a catalog bundle can
+#   register MCP commands that execute code and reference env-var secrets.
+# - `agents.isolation: required` enforces Bubblewrap + pasta per session;
+#   `mode: none` is prohibited in persistent multi-run containers (ADR 0024).
+commands:
+  run.start: allow
+  catalog.apply: confirm
+  preferences.set: confirm
+agents:
+  isolation: required
+# Optional allowlist of permitted repository URL prefixes (empty = unrestricted):
+#repository_allowlist:
+#  - https://github.com/your-org/

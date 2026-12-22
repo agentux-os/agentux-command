@@ -76,6 +76,14 @@ pub struct Node {
     /// When the latest certificate it presented expires (RFC 3339).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub certificate_not_after: String,
+    /// `workstation` or `autonomous_container`, reported in `node.hello`
+    /// (ADR 0032 Phase 2).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub node_kind: String,
+    /// Whether the node runs with `--auto-approve-permissions`, reported in
+    /// `node.hello` for auditability (ADR 0032 Phase 2).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub auto_approve_permissions: Option<bool>,
     /// Whether the node has its command connection open (set by the server).
     pub connected: bool,
     /// `online`, `degraded` or `offline`, from how long ago it was last
@@ -112,7 +120,17 @@ pub fn clock_status(offset_seconds: i64) -> &'static str {
 /// work needing `harnesses`: the least busy node that meets them, the node
 /// id breaking ties. Returns its id and the reason, or a stable explanation
 /// of why none can.
-pub fn place(mut connected: Vec<Node>, harnesses: &[String]) -> Result<(String, String), String> {
+pub fn place(connected: Vec<Node>, harnesses: &[String]) -> Result<(String, String), String> {
+    place_for(connected, harnesses, None)
+}
+
+/// Like [`place`], also filtering by optional `node_kind` (`workstation` or
+/// `autonomous_container`) for hybrid fleets (ADR 0032 Phase 2).
+pub fn place_for(
+    mut connected: Vec<Node>,
+    harnesses: &[String],
+    node_kind: Option<&str>,
+) -> Result<(String, String), String> {
     if connected.is_empty() {
         return Err("no node of the organization is connected".into());
     }
@@ -124,7 +142,7 @@ pub fn place(mut connected: Vec<Node>, harnesses: &[String]) -> Result<(String, 
     let mut refusals = Vec::new();
     let mut eligible = Vec::new();
     for node in &connected {
-        match node.unmet(harnesses) {
+        match node.unmet_for(harnesses, node_kind) {
             None => eligible.push(node),
             Some(why) => refusals.push(format!("{} {why}", node.id)),
         }
@@ -136,10 +154,17 @@ pub fn place(mut connected: Vec<Node>, harnesses: &[String]) -> Result<(String, 
             refusals.join("; ")
         ));
     };
-    let needs = if harnesses.is_empty() {
+    let mut details = Vec::new();
+    if let Some(kind) = node_kind {
+        details.push(format!("kind {kind}"));
+    }
+    if !harnesses.is_empty() {
+        details.push(format!("has {}", harnesses.join(", ")));
+    }
+    let needs = if details.is_empty() {
         String::new()
     } else {
-        format!(", has {}", harnesses.join(", "))
+        format!(", {}", details.join(", "))
     };
     Ok((
         chosen.id.clone(),
@@ -162,15 +187,46 @@ impl Node {
             .unwrap_or(0)
     }
 
+    /// Maximum concurrent active runs the node last advertised
+    /// (`capacity.maxActiveRuns` in its heartbeat or status event).
+    pub fn max_active_runs(&self) -> Option<i64> {
+        self.capacity
+            .as_ref()
+            .and_then(|capacity| capacity["maxActiveRuns"].as_i64())
+            .filter(|&max| max >= 1)
+    }
+
     /// Why the node cannot take a run needing `harnesses`, from what it last
     /// reported over AUXP: its heartbeat status (`draining` and `error` take
-    /// no new work) and its `harness.status` inventory (each harness
-    /// installed, and not signed out). `None` when it can.
+    /// no new work), its capacity cap, and its `harness.status` inventory
+    /// (each harness installed, and not signed out). `None` when it can.
     pub fn unmet(&self, harnesses: &[String]) -> Option<String> {
+        self.unmet_for(harnesses, None)
+    }
+
+    /// Like [`Node::unmet`], also checking an optional required `node_kind`
+    /// (`workstation` or `autonomous_container`).
+    pub fn unmet_for(&self, harnesses: &[String], node_kind: Option<&str>) -> Option<String> {
         match self.status.as_str() {
             "draining" => return Some("is draining".into()),
             "error" => return Some("reports an error".into()),
             _ => {}
+        }
+        if let Some(max) = self.max_active_runs()
+            && self.active_runs() >= max
+        {
+            return Some(format!(
+                "is at capacity ({}/{max} active runs)",
+                self.active_runs()
+            ));
+        }
+        if let Some(want) = node_kind {
+            if self.node_kind.is_empty() {
+                return Some(format!("does not report node kind {want}"));
+            }
+            if self.node_kind != want {
+                return Some(format!("has node kind {}, needs {want}", self.node_kind));
+            }
         }
         for id in harnesses {
             let reported = self
@@ -289,6 +345,12 @@ impl Registry {
             node.clock_status = known.clock_status.clone();
             node.authentication = known.authentication.clone();
             node.certificate_not_after = known.certificate_not_after.clone();
+            if node.node_kind.is_empty() {
+                node.node_kind = known.node_kind.clone();
+            }
+            if node.auto_approve_permissions.is_none() {
+                node.auto_approve_permissions = known.auto_approve_permissions;
+            }
         }
         node.status = "online".into();
         self.stored(&node);
@@ -617,6 +679,21 @@ fn apply_to_node(node: &mut Node, event: Event) -> bool {
     }
     let params = event.params.unwrap_or(Value::Null);
     match event.method.as_str() {
+        "node.status_changed" => {
+            if let Some(status) = params
+                .pointer("/node/status")
+                .and_then(Value::as_str)
+                .filter(|s| matches!(*s, "ready" | "draining" | "error"))
+            {
+                node.status = status.to_string();
+            }
+            if let Some(capacity) = params
+                .pointer("/node/capacity")
+                .filter(|c| c.as_object().is_some_and(|m| !m.is_empty()))
+            {
+                node.capacity = Some(capacity.clone());
+            }
+        }
         "harness.status" => node.harnesses = event.harnesses,
         "harness.limits_changed" => node.limits = event.limits,
         "approval.requested" => {
@@ -1037,6 +1114,146 @@ mod tests {
         let node = registry.get("node-1").unwrap();
         assert_eq!(node.last_sequence, 4);
         assert!(node.harnesses.is_some());
+    }
+
+    #[test]
+    fn node_status_changed_updates_status_and_preserves_empty_capacity() {
+        let registry = Registry::new();
+        registry.hello(Node {
+            id: "node-1".into(),
+            organization_id: "org-1".into(),
+            ..Node::default()
+        });
+        registry.heartbeat_with(
+            "node-1",
+            "ready",
+            Some(json!({"activeRuns": 2, "waitingForHuman": 1})),
+            "2026-12-22T12:00:00Z",
+        );
+        // Empty capacity `{}` must not wipe last heartbeat capacity.
+        registry.apply(Event {
+            node_id: "node-1".into(),
+            organization_id: "org-1".into(),
+            method: "node.status_changed".into(),
+            sequence: 1,
+            occurred_at: "2026-12-22T12:01:00Z".into(),
+            params: Some(json!({
+                "node": {
+                    "nodeId": "node-1",
+                    "status": "draining",
+                    "capacity": {}
+                }
+            })),
+            ..Event::default()
+        });
+        let node = registry.get("node-1").unwrap();
+        assert_eq!(node.status, "draining");
+        assert_eq!(node.active_runs(), 2);
+
+        // Non-empty capacity updates the stored capacity.
+        registry.apply(Event {
+            node_id: "node-1".into(),
+            organization_id: "org-1".into(),
+            method: "node.status_changed".into(),
+            sequence: 2,
+            occurred_at: "2026-12-22T12:02:00Z".into(),
+            params: Some(json!({
+                "node": {
+                    "nodeId": "node-1",
+                    "status": "ready",
+                    "capacity": {"activeRuns": 0, "waitingForHuman": 0}
+                }
+            })),
+            ..Event::default()
+        });
+        let node = registry.get("node-1").unwrap();
+        assert_eq!(node.status, "ready");
+        assert_eq!(node.active_runs(), 0);
+    }
+
+    #[test]
+    fn enforces_max_active_runs_and_node_kind_in_placement() {
+        let mut full = candidate(
+            "node-full",
+            "ready",
+            2,
+            json!([{"id": "codex", "installed": true, "signedIn": true}]),
+        );
+        full.capacity = Some(json!({"activeRuns": 2, "waitingForHuman": 0, "maxActiveRuns": 2}));
+        full.node_kind = "autonomous_container".into();
+
+        let mut auto = candidate(
+            "node-auto",
+            "ready",
+            1,
+            json!([{"id": "codex", "installed": true, "signedIn": true}]),
+        );
+        auto.capacity = Some(json!({"activeRuns": 1, "waitingForHuman": 0, "maxActiveRuns": 2}));
+        auto.node_kind = "autonomous_container".into();
+
+        let mut ws = candidate(
+            "node-ws",
+            "ready",
+            0,
+            json!([{"id": "codex", "installed": true, "signedIn": true}]),
+        );
+        ws.node_kind = "workstation".into();
+
+        let unknown = candidate(
+            "node-unknown",
+            "ready",
+            0,
+            json!([{"id": "codex", "installed": true, "signedIn": true}]),
+        );
+
+        let needs = ["codex".to_string()];
+        assert_eq!(
+            full.unmet_for(&needs, Some("autonomous_container"))
+                .as_deref(),
+            Some("is at capacity (2/2 active runs)")
+        );
+        assert_eq!(
+            ws.unmet_for(&needs, Some("autonomous_container"))
+                .as_deref(),
+            Some("has node kind workstation, needs autonomous_container")
+        );
+        assert_eq!(
+            unknown
+                .unmet_for(&needs, Some("autonomous_container"))
+                .as_deref(),
+            Some("does not report node kind autonomous_container")
+        );
+
+        let (chosen, reason) = place_for(
+            vec![full.clone(), auto.clone(), ws.clone(), unknown.clone()],
+            &needs,
+            Some("autonomous_container"),
+        )
+        .unwrap();
+        assert_eq!(chosen, "node-auto");
+        assert!(reason.contains("kind autonomous_container"), "{reason}");
+
+        let err = place_for(vec![full, ws], &needs, Some("autonomous_container")).unwrap_err();
+        assert!(err.contains("is at capacity (2/2 active runs)"), "{err}");
+        assert!(err.contains("has node kind workstation"), "{err}");
+
+        // Hello metadata persists across reconnect when omitted.
+        let registry = Registry::new();
+        registry.hello(Node {
+            id: "node-m".into(),
+            organization_id: "org-1".into(),
+            node_kind: "autonomous_container".into(),
+            auto_approve_permissions: Some(false),
+            ..Node::default()
+        });
+        registry.hello(Node {
+            id: "node-m".into(),
+            organization_id: "org-1".into(),
+            ..Node::default()
+        });
+        let stored = registry.get("node-m").unwrap();
+        assert_eq!(stored.node_kind, "autonomous_container");
+        assert_eq!(stored.auto_approve_permissions, Some(false));
     }
 
     #[test]

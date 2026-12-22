@@ -1160,7 +1160,8 @@ async fn a_run_waits_with_a_reason_until_a_node_meets_the_mission_requirements()
     assert_eq!(
         node.requirements.lock().unwrap()[0],
         Requirements {
-            harnesses: vec!["codex".into()]
+            harnesses: vec!["codex".into()],
+            node_kind: None,
         }
     );
 

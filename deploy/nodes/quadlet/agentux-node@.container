@@ -1,0 +1,63 @@
+[Unit]
+Description=AgentUX autonomous container node (%i)
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+# Pin by @sha256: digest in a per-instance drop-in for production builds.
+Image=ghcr.io/agentux-os/agentux-node:latest
+ContainerName=agentux-node-%i
+HostName=node-%i
+Network=agentux-nodes.network
+
+# Distinct UID/GID from agentux-command (10001). Run autonomous node units
+# under a separate host OS account / subuid range from Command so keys are
+# never co-owned on the host (ADR 0032).
+User=10002:10002
+DropCapability=all
+NoNewPrivileges=true
+ReadOnly=true
+Tmpfs=/tmp:rw,nosuid,nodev
+Tmpfs=/var/tmp:rw,nosuid,nodev
+Tmpfs=/run:rw,nosuid,nodev
+# Uncomment only if the container runtime does not expose /dev/net/tun to
+# rootless pasta by default:
+#AddDevice=/dev/net/tun
+
+# Persistent state volume: node.json, gateway.json, gateway-answers/,
+# gateway-pending.json, organization-catalog.json, agentuxd.db, artifacts/, src/.
+Volume=agentux-node-%i:/var/lib/agentux-node:Z
+# Hardcoded policy path read by both agentux-gateway and agentuxd.
+Volume=/var/lib/agentux/nodes/node-policy.yaml:/etc/agentux/node-policy.yaml:ro,Z
+
+EnvironmentFile=/var/lib/agentux/nodes/node.env
+EnvironmentFile=-/var/lib/agentux/nodes/node-%i.env
+Environment=AGENTUX_NODE_ID=node-%i
+Environment=AGENTUX_NODE_KIND=autonomous_container
+Environment=AGENTUX_NODE_MAX_ACTIVE_RUNS=2
+Environment=CREDENTIALS_DIRECTORY=/run/agentux-credentials
+
+# Per-instance enrollment token and provider/MCP secrets belong in a drop-in:
+#   agentux-node@%i.container.d/10-enrollment.conf   (written by provision-node.sh)
+#   agentux-node@%i.container.d/20-secrets.conf      (mount into /run/agentux-credentials, mode=0400, uid=10002)
+# Never pass API keys or MCP secrets via Secret=...,type=env.
+
+PidsLimit=512
+HealthCmd=/usr/local/libexec/agentux-node/healthcheck.sh
+HealthInterval=15s
+HealthTimeout=5s
+HealthRetries=3
+HealthOnFailure=kill
+
+# Bound container logs so builds cannot exhaust disk shared with PostgreSQL.
+LogDriver=journald
+
+[Service]
+MemoryMax=4G
+CPUQuota=200%
+TimeoutStopSec=120s
+Restart=on-failure
+RestartSec=10s
+
+[Install]
+WantedBy=multi-user.target

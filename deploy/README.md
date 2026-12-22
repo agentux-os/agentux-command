@@ -714,3 +714,7 @@ append, per-node cursor advancement and projection updates share a transaction;
 approval decisions and their organization-scoped idempotency records are
 durable. Keep a verified database backup before upgrading the service image.
 The bundle runs one Command and one PostgreSQL; it is not highly available.
+
+## Autonomous container nodes (fleet modes)
+
+By default this bundle runs Command for human-operated **`workstations`**. To also run headless **`autonomous-containers`** (or a **`hybrid`** fleet with both workstations and containers) using lightweight `agentux-node` OCI images, see the opt-in manifests and provisioning helper in [`deploy/nodes/`](nodes/README.md) ([ADR 0032](https://github.com/agentux-os/agentux/blob/main/docs/adr/0032-workstation-iso-and-containerized-autonomous-nodes.md)). They stay separate from `deploy/quadlet/` so workstation-only installs and `agentux-os`'s `profile-command` are unaffected. Phase 1 autonomous containers are scoped to **trusted repositories / non-production evaluation** until host-enforced egress allowlist filtering (ADR 0024) is in place.

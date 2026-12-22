@@ -189,6 +189,94 @@ struct Inner {
     /// Where organizations' notification channels are sent (command#59),
     /// when Command keeps its state in a database.
     notify_sender: Option<Arc<dyn crate::notify::channels::Sender>>,
+    /// Sliding-window rate limiter protecting unauthenticated `POST /v1/enroll`.
+    enroll_rate_limit: Arc<EnrollRateLimiter>,
+}
+
+const ENROLL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const ENROLL_MAX_TRACKED_IPS: usize = 4096;
+
+/// Bounded in-memory sliding-window rate limiter for unauthenticated `POST /v1/enroll`.
+struct EnrollRateLimiter {
+    per_ip_limit: usize,
+    global_limit: usize,
+    state: std::sync::Mutex<EnrollRateState>,
+}
+
+#[derive(Default)]
+struct EnrollRateState {
+    global: std::collections::VecDeque<std::time::Instant>,
+    by_ip: HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+}
+
+impl EnrollRateLimiter {
+    fn from_env() -> Self {
+        let per_ip = std::env::var("AGENTUX_COMMAND_ENROLL_RATE_LIMIT_PER_MINUTE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|v| v.clamp(1, 600))
+            .unwrap_or(30);
+        let global = per_ip.saturating_mul(4).max(120);
+        Self::new(per_ip, global)
+    }
+
+    fn new(per_ip_limit: usize, global_limit: usize) -> Self {
+        Self {
+            per_ip_limit,
+            global_limit,
+            state: std::sync::Mutex::new(EnrollRateState::default()),
+        }
+    }
+
+    fn allow(&self, ip: &str, now: std::time::Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cutoff = now.checked_sub(ENROLL_WINDOW);
+        let prune = |q: &mut std::collections::VecDeque<std::time::Instant>| {
+            if let Some(c) = cutoff {
+                while q.front().is_some_and(|&t| t <= c) {
+                    q.pop_front();
+                }
+            }
+        };
+
+        prune(&mut state.global);
+        if state.global.len() >= self.global_limit {
+            return false;
+        }
+
+        if let Some(queue) = state.by_ip.get_mut(ip) {
+            prune(queue);
+            if queue.len() >= self.per_ip_limit {
+                return false;
+            }
+            queue.push_back(now);
+            state.global.push_back(now);
+            return true;
+        }
+
+        if state.by_ip.len() >= ENROLL_MAX_TRACKED_IPS {
+            // Drop expired buckets first, then evict the oldest bucket so an
+            // IP-spoofing flood cannot grow memory unboundedly.
+            state.by_ip.retain(|_, q| {
+                prune(q);
+                !q.is_empty()
+            });
+            if state.by_ip.len() >= ENROLL_MAX_TRACKED_IPS
+                && let Some(oldest) = state
+                    .by_ip
+                    .iter()
+                    .min_by_key(|(_, q)| q.back().copied())
+                    .map(|(k, _)| k.clone())
+            {
+                state.by_ip.remove(&oldest);
+            }
+        }
+        let mut queue = std::collections::VecDeque::new();
+        queue.push_back(now);
+        state.by_ip.insert(ip.to_string(), queue);
+        state.global.push_back(now);
+        true
+    }
 }
 
 /// A Command server, configured with the `with_*` methods, served by
@@ -264,6 +352,7 @@ impl Handler {
                 event_sink_configured: false,
                 event_retention_enabled: false,
                 notify_sender: None,
+                enroll_rate_limit: Arc::new(EnrollRateLimiter::from_env()),
             },
         }
     }
@@ -1177,6 +1266,17 @@ impl Inner {
                     .as_ref()
                     .and_then(|params| params.get("appliedCatalog"))
                     .cloned(),
+                node_kind: raw
+                    .as_ref()
+                    .and_then(|params| params.get("nodeKind"))
+                    .and_then(Value::as_str)
+                    .filter(|k| matches!(*k, "workstation" | "autonomous_container"))
+                    .unwrap_or_default()
+                    .to_string(),
+                auto_approve_permissions: raw
+                    .as_ref()
+                    .and_then(|params| params.get("autoApprovePermissions"))
+                    .and_then(Value::as_bool),
                 ..nodes::Node::default()
             }),
             "node.heartbeat" => {
@@ -3319,7 +3419,23 @@ async fn enrollment_certificate(
 }
 
 /// Trades an enrollment token for the node's credential.
-async fn redeem(State(s): AppState, body: Bytes) -> Response {
+async fn redeem(State(s): AppState, peer: PeerInfo, body: Bytes) -> Response {
+    let client_ip = peer
+        .map(|axum::Extension(axum::extract::ConnectInfo(p))| p.address.ip().to_string())
+        .unwrap_or_else(|| "unknown".into());
+    if !s
+        .enroll_rate_limit
+        .allow(&client_ip, std::time::Instant::now())
+    {
+        let mut response = error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many enrollment requests; try again later",
+        );
+        response
+            .headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
+        return response;
+    }
     // The protocol's redemption: nodeName and hostname may be null.
     let Some(request) = parse::<enrollment::Redemption>(&body, 16 << 10) else {
         return error(StatusCode::BAD_REQUEST, "invalid JSON");
@@ -4955,8 +5071,12 @@ impl missions::Nodes for NodesVia<'_> {
             .filter(|n| n.organization_id == organization_id && n.presence == "online")
             .filter(|n| self.0.hub.connected(&n.id))
             .collect();
-        nodes::place(connected, &requirements.harnesses)
-            .map(|(node_id, reason)| missions::Placement { node_id, reason })
+        nodes::place_for(
+            connected,
+            &requirements.harnesses,
+            requirements.node_kind.as_deref(),
+        )
+        .map(|(node_id, reason)| missions::Placement { node_id, reason })
     }
 
     fn suits(
@@ -4971,7 +5091,7 @@ impl missions::Nodes for NodesVia<'_> {
             .get(node_id)
             .filter(|node| node.organization_id == organization_id)
             .ok_or_else(|| "is not available in the run organization".to_string())?;
-        match node.unmet(&requirements.harnesses) {
+        match node.unmet_for(&requirements.harnesses, requirements.node_kind.as_deref()) {
             Some(why) => Err(why),
             None => Ok(()),
         }
@@ -6769,4 +6889,34 @@ async fn a2a_list_tasks(
         StatusCode::OK,
         json!({"tasks": tasks, "nextPageToken": next, "pageSize": page_size, "totalSize": total}),
     )
+}
+
+#[cfg(test)]
+mod enroll_rate_limit_tests {
+    use super::*;
+
+    #[test]
+    fn enforces_per_ip_global_window_and_bounded_map() {
+        let limiter = EnrollRateLimiter::new(2, 3);
+        let t0 = std::time::Instant::now();
+        assert!(limiter.allow("10.0.0.1", t0));
+        assert!(limiter.allow("10.0.0.1", t0));
+        assert!(!limiter.allow("10.0.0.1", t0));
+
+        // Another IP still allowed until global cap (3) hits.
+        assert!(limiter.allow("10.0.0.2", t0));
+        assert!(!limiter.allow("10.0.0.3", t0));
+
+        // After the 60s window expires, requests are accepted again.
+        let t1 = t0 + ENROLL_WINDOW + std::time::Duration::from_secs(1);
+        assert!(limiter.allow("10.0.0.1", t1));
+
+        // Map stays bounded under unique IP flood.
+        let flood = EnrollRateLimiter::new(100, ENROLL_MAX_TRACKED_IPS + 50);
+        for i in 0..(ENROLL_MAX_TRACKED_IPS + 20) {
+            assert!(flood.allow(&format!("192.0.2.{i}"), t0));
+        }
+        let state = flood.state.lock().unwrap();
+        assert!(state.by_ip.len() <= ENROLL_MAX_TRACKED_IPS);
+    }
 }

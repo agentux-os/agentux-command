@@ -177,9 +177,22 @@ pub fn validate(document: &Value, organization_id: &str) -> Vec<String> {
             ));
             continue;
         };
-        for key in requirements.keys().filter(|key| *key != "harnesses") {
+        for key in requirements
+            .keys()
+            .filter(|key| !matches!(key.as_str(), "harnesses" | "node_kind"))
+        {
             problems.push(format!(
                 "mission {id:?}: node_requirements.{key} is not a requirement Command can check"
+            ));
+        }
+        if let Some(node_kind) = requirements.get("node_kind")
+            && !matches!(
+                node_kind.as_str(),
+                Some("workstation" | "autonomous_container")
+            )
+        {
+            problems.push(format!(
+                "mission {id:?}: node_requirements.node_kind must be workstation or autonomous_container"
             ));
         }
         if let Some(harnesses) = requirements.get("harnesses") {
@@ -1245,6 +1258,8 @@ mod tests {
             validate(&doc, "acme")
         };
         assert!(with(json!({"harnesses": ["codex", "claude"]})).is_empty());
+        assert!(with(json!({"node_kind": "autonomous_container"})).is_empty());
+        assert!(with(json!({"node_kind": "workstation", "harnesses": ["codex"]})).is_empty());
         assert!(with(json!({})).is_empty());
         for (requirements, problem) in [
             (json!(["codex"]), "node_requirements must be an object"),
@@ -1255,6 +1270,10 @@ mod tests {
             (
                 json!({"harnesses": [""]}),
                 "node_requirements.harnesses must list harness ids",
+            ),
+            (
+                json!({"node_kind": "vm"}),
+                "node_requirements.node_kind must be workstation or autonomous_container",
             ),
             (
                 json!({"gpu": true}),
