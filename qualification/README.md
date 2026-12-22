@@ -129,6 +129,10 @@ measures it with `benchmarks/command_bench.py` (command#52).
   256. It takes about 5 minutes.
 - `full` runs 1 to 128 with 2,000 requests each, and an overload of 512,
   for dedicated target hardware.
+- The benchmark's temporary deployment sets the enrollment limit to 600 per
+  minute because all synthetic nodes enroll from the same host address. The
+  override applies only to this benchmark process; staging and production
+  keep the server default.
 
 **Results.** `DIR/results/benchmark.json` (`agentux-command-benchmark.v1`)
 records:

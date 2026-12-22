@@ -186,7 +186,9 @@ scenario_rows() {
 log "deploying $image"
 podman pull -q "$image" >/dev/null
 digest=$(podman image inspect --format '{{.Digest}}' "$image")
-deploy_bundle "$image" "$org"
+# All synthetic enrollments share the runner's source IP. Raise only this
+# ephemeral benchmark deployment's limit to the server-supported maximum.
+deploy_bundle "$image" "$org" 600
 publish_organization "$org"
 started_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 

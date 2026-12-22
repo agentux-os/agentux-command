@@ -129,7 +129,7 @@ expect() {
 # The bundle up with IMAGE, and an operator token for ORG in $admin (and
 # $work/admin-token).
 deploy_bundle() {
-    local image_used=$1 organization=$2 password
+    local image_used=$1 organization=$2 enrollment_limit=${3:-} password
     password=$(head -c 48 /dev/urandom | base64 | tr -d '/+=' | head -c 32)
     printf '%s' "$password" >"$work/postgres-password"
     printf '%s' "$password" | podman secret create agentux-command-postgres-password - >/dev/null
@@ -139,6 +139,11 @@ deploy_bundle() {
         sh "$repo/deploy/scripts/keys.sh" init "$work/keys.sealed.json" >"$work/trust-anchor" 2>/dev/null
     sed -e "s|^AGENTUX_COMMAND_PUBLIC_URL=.*|AGENTUX_COMMAND_PUBLIC_URL=$url|" \
         "$repo/deploy/config/command.env.example" >"$work/command.env"
+    if [ -n "$enrollment_limit" ]; then
+        [[ $enrollment_limit =~ ^[0-9]+$ ]] && (( enrollment_limit >= 1 && enrollment_limit <= 600 )) \
+            || { echo "enrollment limit must be an integer from 1 to 600" >&2; return 2; }
+        printf 'AGENTUX_COMMAND_ENROLL_RATE_LIMIT_PER_MINUTE=%s\n' "$enrollment_limit" >>"$work/command.env"
+    fi
     render "$image_used"
     start_unit agentux-command-network
     start_unit agentux-command-postgres-volume
