@@ -657,6 +657,10 @@ impl Handler {
             .route("/v1/enroll", post(redeem))
             .route("/v1/enrollment-tokens", post(issue_tokens))
             .route("/v1/enrollments", get(list_enrollments))
+            .route(
+                "/v1/organizations/{org}/capacity-queue",
+                get(capacity_queue),
+            )
             .route("/v1/nodes/{node}/approve", post(approve_node))
             .route("/v1/nodes/{node}/revoke", post(revoke_node))
             .route("/v1/nodes/{node}/commands", post(command))
@@ -1609,14 +1613,35 @@ async fn metrics_endpoint(State(s): AppState, headers: HeaderMap) -> Response {
     let mut running = 0usize;
     let mut waiting = 0usize;
     let mut oldest_waiting_age = 0i64;
+    let mut oldest_capacity_waiting_age = 0i64;
+    let mut waiting_by_reason = std::collections::BTreeMap::from([
+        (missions::WAIT_CAPACITY, 0usize),
+        (missions::WAIT_NODE_UNAVAILABLE, 0usize),
+        (missions::WAIT_HUMAN_GATE, 0usize),
+        (missions::WAIT_NODE_CONFIRMATION, 0usize),
+        (missions::WAIT_DELEGATION, 0usize),
+        ("other", 0usize),
+    ]);
     if let Ok(runs) = s.runs.active(None).await {
         for run in runs {
             match run.status.as_str() {
                 missions::RUNNING => running += 1,
                 missions::WAITING => {
                     waiting += 1;
-                    oldest_waiting_age = oldest_waiting_age
-                        .max((chrono::Utc::now() - run.updated_at).num_seconds().max(0));
+                    let age = (chrono::Utc::now() - run.updated_at).num_seconds().max(0);
+                    oldest_waiting_age = oldest_waiting_age.max(age);
+                    let reason = match run.waiting_reason.as_str() {
+                        missions::WAIT_CAPACITY => {
+                            oldest_capacity_waiting_age = oldest_capacity_waiting_age.max(age);
+                            missions::WAIT_CAPACITY
+                        }
+                        missions::WAIT_NODE_UNAVAILABLE => missions::WAIT_NODE_UNAVAILABLE,
+                        missions::WAIT_HUMAN_GATE => missions::WAIT_HUMAN_GATE,
+                        missions::WAIT_NODE_CONFIRMATION => missions::WAIT_NODE_CONFIRMATION,
+                        missions::WAIT_DELEGATION => missions::WAIT_DELEGATION,
+                        _ => "other",
+                    };
+                    *waiting_by_reason.entry(reason).or_insert(0) += 1;
                 }
                 _ => {}
             }
@@ -1627,6 +1652,16 @@ async fn metrics_endpoint(State(s): AppState, headers: HeaderMap) -> Response {
     output.push_str("# HELP command_mission_waiting_oldest_age_seconds Age of the oldest currently waiting mission.\n# TYPE command_mission_waiting_oldest_age_seconds gauge\n");
     output.push_str(&format!(
         "command_mission_waiting_oldest_age_seconds {oldest_waiting_age}\n"
+    ));
+    output.push_str("# HELP command_mission_runs_waiting Currently waiting mission runs by fixed reason.\n# TYPE command_mission_runs_waiting gauge\n");
+    for (reason, count) in waiting_by_reason {
+        output.push_str(&format!(
+            "command_mission_runs_waiting{{reason=\"{reason}\"}} {count}\n"
+        ));
+    }
+    output.push_str("# HELP command_mission_runs_waiting_capacity_oldest_age_seconds Age of the oldest mission run waiting for node capacity.\n# TYPE command_mission_runs_waiting_capacity_oldest_age_seconds gauge\n");
+    output.push_str(&format!(
+        "command_mission_runs_waiting_capacity_oldest_age_seconds {oldest_capacity_waiting_age}\n"
     ));
 
     let nodes = s.registry.list();
@@ -1682,7 +1717,17 @@ async fn instance(State(s): AppState) -> Response {
     )
 }
 
-async fn list_nodes(State(s): AppState, headers: HeaderMap) -> Response {
+#[derive(Deserialize, Default)]
+struct NodesQuery {
+    #[serde(rename = "includeArchived", default)]
+    include_archived: bool,
+}
+
+async fn list_nodes(
+    State(s): AppState,
+    Query(query): Query<NodesQuery>,
+    headers: HeaderMap,
+) -> Response {
     // Node telemetry names repositories, agents and spend: operators only,
     // and only their organizations' nodes.
     let operator = match s.operator(&headers).await {
@@ -1695,14 +1740,165 @@ async fn list_nodes(State(s): AppState, headers: HeaderMap) -> Response {
             "organization.read capability required",
         );
     }
+    let archived_ephemeral: std::collections::HashSet<String> = if query.include_archived {
+        std::collections::HashSet::new()
+    } else {
+        s.enroll
+            .credentials()
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| c.ephemeral && c.revoked_at.is_some())
+            .map(|c| c.node_id)
+            .collect()
+    };
     let mut list = s.registry.list();
-    list.retain(|node| operator.can(&node.organization_id, auth::ORGANIZATION_READ));
+    list.retain(|node| {
+        operator.can(&node.organization_id, auth::ORGANIZATION_READ)
+            && !archived_ephemeral.contains(&node.id)
+    });
     for node in &mut list {
         node.connected = s.hub.connected(&node.id);
     }
     reply(
         StatusCode::OK,
         serde_json::to_value(list).unwrap_or_default(),
+    )
+}
+
+/// Org-scoped queue of mission runs waiting specifically for node capacity,
+/// plus current capacity summary by node kind for external autoscalers
+/// (ADR 0032 Phase 3). Authorized with `organization.read` or `node.enroll`.
+async fn capacity_queue(
+    State(s): AppState,
+    Path(org): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    let operator = match s.operator(&headers).await {
+        Ok(p) => p,
+        Err(denied) => return *denied,
+    };
+    if !operator.can(&org, auth::ORGANIZATION_READ) && !operator.can(&org, auth::NODE_ENROLL) {
+        return forbidden(auth::NODE_ENROLL, &org);
+    }
+    let active = match s.runs.active(Some(&org)).await {
+        Ok(runs) => runs,
+        Err(e) => return error(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()),
+    };
+    let now = Utc::now();
+    let mut waiting_capacity_runs = 0usize;
+    let mut oldest_waiting_seconds = 0i64;
+    let mut groups: std::collections::BTreeMap<(Option<String>, Vec<String>), (usize, i64)> =
+        std::collections::BTreeMap::new();
+    for run in active {
+        if run.status != missions::WAITING || run.waiting_reason != missions::WAIT_CAPACITY {
+            continue;
+        }
+        waiting_capacity_runs += 1;
+        let age = (now - run.updated_at).num_seconds().max(0);
+        oldest_waiting_seconds = oldest_waiting_seconds.max(age);
+        let req = run.waiting_requirements.unwrap_or_default();
+        let entry = groups
+            .entry((req.node_kind, req.harnesses))
+            .or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.max(age);
+    }
+    let by_requirement: Vec<Value> = groups
+        .into_iter()
+        .map(|((node_kind, harnesses), (waiting_runs, oldest))| {
+            json!({
+                "nodeKind": node_kind,
+                "harnesses": harnesses,
+                "waitingRuns": waiting_runs,
+                "oldestWaitingSeconds": oldest,
+            })
+        })
+        .collect();
+
+    let ephemeral_ids: std::collections::HashSet<String> = s
+        .enroll
+        .credentials()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|c| c.organization_id == org && c.ephemeral && c.revoked_at.is_none())
+        .map(|c| c.node_id)
+        .collect();
+    let org_nodes = s.registry.list();
+    let mut autonomous_nodes: Vec<Value> = org_nodes
+        .iter()
+        .filter(|node| {
+            node.organization_id == org
+                && node.node_kind == "autonomous_container"
+                && s.hub.connected(&node.id)
+        })
+        .map(|node| {
+            json!({
+                "nodeId": node.id,
+                "status": node.status,
+                "activeRuns": node.active_runs(),
+                "maxActiveRuns": node.max_active_runs(),
+                "ephemeral": ephemeral_ids.contains(&node.id),
+            })
+        })
+        .collect();
+    autonomous_nodes.sort_by(|a, b| {
+        a["nodeId"]
+            .as_str()
+            .unwrap_or_default()
+            .cmp(b["nodeId"].as_str().unwrap_or_default())
+    });
+
+    let summarize = |want_kind: &str| {
+        let mut online = 0usize;
+        let mut draining = 0usize;
+        let mut active_runs = 0i64;
+        let mut max_active_runs = 0i64;
+        let mut free_slots = 0i64;
+        for node in &org_nodes {
+            if node.organization_id != org || node.node_kind != want_kind {
+                continue;
+            }
+            if !s.hub.connected(&node.id) {
+                continue;
+            }
+            if node.status == "draining" {
+                draining += 1;
+            } else {
+                online += 1;
+            }
+            let a = node.active_runs();
+            active_runs += a;
+            if let Some(m) = node.max_active_runs() {
+                max_active_runs += m;
+                if node.status != "draining" {
+                    free_slots += (m - a).max(0);
+                }
+            }
+        }
+        json!({
+            "online": online,
+            "draining": draining,
+            "activeRuns": active_runs,
+            "maxActiveRuns": max_active_runs,
+            "freeSlots": free_slots,
+        })
+    };
+
+    reply(
+        StatusCode::OK,
+        json!({
+            "organizationId": org,
+            "waitingCapacityRuns": waiting_capacity_runs,
+            "oldestWaitingSeconds": oldest_waiting_seconds,
+            "byRequirement": by_requirement,
+            "nodes": {
+                "autonomousContainer": summarize("autonomous_container"),
+                "workstation": summarize("workstation"),
+            },
+            "autonomousNodes": autonomous_nodes,
+        }),
     )
 }
 
@@ -3613,6 +3809,10 @@ struct TokensRequest {
     /// Otherwise `auxe1_`, which every node reads.
     #[serde(deserialize_with = "crate::nullable")]
     token_version: i64,
+    /// When true, enrolled nodes are marked ephemeral and auto-archived when
+    /// revoked (ADR 0032 Phase 3).
+    #[serde(deserialize_with = "crate::nullable")]
+    ephemeral: bool,
 }
 
 /// Creates enrollment tokens (operators with node.enroll).
@@ -3642,7 +3842,11 @@ async fn issue_tokens(State(s): AppState, headers: HeaderMap, body: Bytes) -> Re
         _ => return error(StatusCode::BAD_REQUEST, "tokenVersion is 1 or 2"),
     };
     let base = s.node_url(&headers);
-    let (org, require_approval) = (request.organization_id.clone(), request.require_approval);
+    let (org, require_approval, ephemeral) = (
+        request.organization_id.clone(),
+        request.require_approval,
+        request.ephemeral,
+    );
     if let Some(template) = &request.provision {
         if template.user.trim().is_empty() {
             return error(
@@ -3672,6 +3876,7 @@ async fn issue_tokens(State(s): AppState, headers: HeaderMap, body: Bytes) -> Re
                 require_approval: request.require_approval,
                 created_by: operator.subject.clone(),
                 trust_anchor,
+                ephemeral,
             },
             Utc::now(),
         )
@@ -3685,7 +3890,7 @@ async fn issue_tokens(State(s): AppState, headers: HeaderMap, body: Bytes) -> Re
         &org,
         "node.enrollment_tokens.issued",
         &operator,
-        json!({"count": tokens.len(), "nodeNames": names, "requireApproval": require_approval}),
+        json!({"count": tokens.len(), "nodeNames": names, "requireApproval": require_approval, "ephemeral": ephemeral}),
     )
     .await;
     let Some(template) = request.provision else {
@@ -3707,8 +3912,13 @@ async fn issue_tokens(State(s): AppState, headers: HeaderMap, body: Bytes) -> Re
     )
 }
 
-/// Every enrolled node and its state.
-async fn list_enrollments(State(s): AppState, headers: HeaderMap) -> Response {
+/// Every enrolled node and its state (revoked ephemeral nodes are hidden
+/// unless `?includeArchived=true`).
+async fn list_enrollments(
+    State(s): AppState,
+    Query(query): Query<NodesQuery>,
+    headers: HeaderMap,
+) -> Response {
     let operator = match s.operator(&headers).await {
         Ok(p) => p,
         Err(denied) => return *denied,
@@ -3721,7 +3931,10 @@ async fn list_enrollments(State(s): AppState, headers: HeaderMap) -> Response {
     }
     match s.enroll.credentials().await {
         Ok(mut credentials) => {
-            credentials.retain(|c| operator.can(&c.organization_id, auth::ORGANIZATION_READ));
+            credentials.retain(|c| {
+                operator.can(&c.organization_id, auth::ORGANIZATION_READ)
+                    && (query.include_archived || !(c.ephemeral && c.revoked_at.is_some()))
+            });
             reply(
                 StatusCode::OK,
                 json!({"instanceId": s.instance, "nodes": credentials}),
@@ -3773,6 +3986,15 @@ async fn decide_node(
         let result = s.enroll.revoke(&node_id, Utc::now()).await;
         if result.is_ok() {
             s.hub.disconnect(&node_id);
+            let is_ephemeral = s
+                .enroll
+                .credentials()
+                .await
+                .map(|list| list.iter().any(|c| c.node_id == node_id && c.ephemeral))
+                .unwrap_or(false);
+            if is_ephemeral {
+                s.registry.remove(&node_id);
+            }
         }
         result
     };

@@ -68,6 +68,13 @@ podman compose -f deploy/nodes/compose.yaml --profile autonomous-nodes up -d
 
 Do **not** use `--scale agentux-node=N` with a shared token or volume — enrollment tokens are single-use and each worker requires its own persistent `/var/lib/agentux-node` volume.
 
+## Phase 3: egress allowlist, ephemeral nodes, capacity queue, and external scaler
+
+- **Host-enforced egress allowlist (`egress-nodes.sh`):** installs the atomic `inet agentux_nodes_egress` nftables table allowing only Command's HTTPS port, optional DNS forwarder, and TCP 443 to hosts/CIDRs in `nodes-egress.conf.example`, while dropping `10.89.42.0/24`, inter-node traffic, RFC1918/CGNAT, and link-local/cloud metadata (`169.254.0.0/16`, `100.100.100.200/32`, `fe80::/10`, `fc00::/7`, `fd00:ec2::254`). Schedule with `systemd/agentux-nodes-egress.{service,timer}`. For dual-home Command hosts, set `COMMAND_NODES_IP` when running `deploy/scripts/egress.sh`.
+- **Ephemeral nodes (`--ephemeral`):** `provision-node.sh --ephemeral` issues tokens with `ephemeral: true` and enables `AGENTUX_NODE_DRAIN_UNTIL_IDLE=1`. When revoked, ephemeral nodes are evicted from active registry and hidden from `GET /v1/nodes` and `GET /v1/enrollments` unless `?includeArchived=true` is passed (audit logs and revocation records remain intact).
+- **Capacity-waiting queue API:** `GET /v1/organizations/<org>/capacity-queue` (authorized with `organization.read` or `node.enroll`) reports runs waiting specifically due to node saturation (`waitingReason == "capacity"`), grouped by `(nodeKind, harnesses)`, alongside connected capacity summaries.
+- **External autoscaler (`scaler/`):** see [`scaler/README.md`](scaler/README.md) for the out-of-process `agentux-scaler.sh` controller (`podman-quadlet`, `docker`, and `dry-run` drivers).
+
 ## Security reminders
 
 - Keep `agents.isolation: required` and `catalog.apply: confirm` in `node-policy.yaml`; `isolation.agents.mode: none` is prohibited in persistent multi-run containers.

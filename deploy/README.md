@@ -287,6 +287,8 @@ infinity.
 | `command_database_size_bytes` | gauge / bytes | none | Current PostgreSQL database size |
 | `command_mission_runs` | gauge / runs | state | Active runs in running or waiting state |
 | `command_mission_waiting_oldest_age_seconds` | gauge / seconds | none | Age of the oldest waiting run |
+| `command_mission_runs_waiting` | gauge / runs | reason | Waiting runs grouped by fixed reason (`capacity`, `node_unavailable`, `human_gate`, `node_confirmation`, `delegation`, `other`) |
+| `command_mission_runs_waiting_capacity_oldest_age_seconds` | gauge / seconds | none | Age of the oldest run waiting specifically for node capacity |
 | `command_nodes` | gauge / nodes | presence | Nodes grouped by heartbeat-derived online/degraded/offline state |
 | `command_node_connections` | gauge / nodes | state | Connected or disconnected node protocol channels |
 | `command_node_heartbeat_max_age_seconds` | gauge / seconds | none | Maximum age of a known node heartbeat |

@@ -85,6 +85,9 @@ pub struct TokenRequest {
     /// The trust anchor of Command's keys (agentux-protocol ADR 0022): the
     /// tokens are `auxe2_` tokens carrying it. Without it, `auxe1_`.
     pub trust_anchor: Option<String>,
+    /// When true, nodes enrolled with this token are ephemeral workers that
+    /// are auto-archived after revocation (ADR 0032 Phase 3).
+    pub ephemeral: bool,
 }
 
 /// Shown once, when it is created.
@@ -109,6 +112,10 @@ pub struct Credential {
     pub enrolled_at: DateTime<Utc>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revoked_at: Option<DateTime<Utc>>,
+    /// True for short-lived autonomous workers eligible for auto-archival
+    /// when revoked (ADR 0032 Phase 3).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ephemeral: bool,
 }
 
 impl Credential {
@@ -280,6 +287,7 @@ struct TokenRecord {
     organization_id: String,
     node_name: String,
     require_approval: bool,
+    ephemeral: bool,
     expires_at: DateTime<Utc>,
     used: bool,
 }
@@ -347,6 +355,7 @@ impl Store for Memory {
                         organization_id: request.organization_id.clone(),
                         node_name: request.node_name.clone(),
                         require_approval: request.require_approval,
+                        ephemeral: request.ephemeral,
                         expires_at,
                         used: false,
                     },
@@ -393,6 +402,7 @@ impl Store for Memory {
             approved: !record.require_approval,
             enrolled_at: now,
             revoked_at: None,
+            ephemeral: record.ephemeral,
         };
         if let Some(record) = state.tokens.get_mut(&key) {
             record.used = true;
@@ -503,8 +513,8 @@ impl Store for Postgres {
             let token = new_token(&instance, request.trust_anchor.as_deref());
             let expires_at = now + request.ttl;
             tx.execute(
-                "INSERT INTO enrollment_tokens (token_hash, organization_id, node_name, require_approval, expires_at, created_by) VALUES ($1, $2, $3, $4, $5, $6)",
-                &[&hash(&token), &request.organization_id, &request.node_name, &request.require_approval, &expires_at, &request.created_by],
+                "INSERT INTO enrollment_tokens (token_hash, organization_id, node_name, require_approval, ephemeral, expires_at, created_by) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+                &[&hash(&token), &request.organization_id, &request.node_name, &request.require_approval, &request.ephemeral, &expires_at, &request.created_by],
             )
             .await
             .map_err(|e| Error::Storage(format!("store a token: {e}")))?;
@@ -535,7 +545,7 @@ impl Store for Postgres {
         let tx = client.transaction().await?;
         let row = tx
             .query_opt(
-                "SELECT organization_id, node_name, require_approval, expires_at, used_at FROM enrollment_tokens WHERE token_hash = $1 FOR UPDATE",
+                "SELECT organization_id, node_name, require_approval, ephemeral, expires_at, used_at FROM enrollment_tokens WHERE token_hash = $1 FOR UPDATE",
                 &[&token_hash],
             )
             .await?
@@ -543,8 +553,9 @@ impl Store for Postgres {
         let organization_id: String = row.get(0);
         let token_name: String = row.get(1);
         let require_approval: bool = row.get(2);
-        let expires_at: DateTime<Utc> = row.get(3);
-        let used_at: Option<DateTime<Utc>> = row.get(4);
+        let ephemeral: bool = row.get(3);
+        let expires_at: DateTime<Utc> = row.get(4);
+        let used_at: Option<DateTime<Utc>> = row.get(5);
         if used_at.is_some() {
             return Err(Error::UsedToken);
         }
@@ -571,13 +582,13 @@ impl Store for Postgres {
         let approved = !require_approval;
         // A revoked node's id may be enrolled again.
         tx.execute(
-            "INSERT INTO node_credentials (node_id, organization_id, secret_hash, hostname, approved, enrolled_at, approved_at)
-             VALUES ($1, $2, $3, $4, $5, $6, CASE WHEN $5 THEN $6::timestamptz END)
+            "INSERT INTO node_credentials (node_id, organization_id, secret_hash, hostname, approved, ephemeral, enrolled_at, approved_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, CASE WHEN $5 THEN $7::timestamptz END)
              ON CONFLICT (node_id) DO UPDATE SET organization_id = EXCLUDED.organization_id, secret_hash = EXCLUDED.secret_hash,
-                 hostname = EXCLUDED.hostname, approved = EXCLUDED.approved, enrolled_at = EXCLUDED.enrolled_at,
-                 approved_at = EXCLUDED.approved_at, revoked_at = NULL
+                 hostname = EXCLUDED.hostname, approved = EXCLUDED.approved, ephemeral = EXCLUDED.ephemeral,
+                 enrolled_at = EXCLUDED.enrolled_at, approved_at = EXCLUDED.approved_at, revoked_at = NULL
              WHERE node_credentials.revoked_at IS NOT NULL",
-            &[&id, &organization_id, &hash(&secret), &hostname, &approved, &now],
+            &[&id, &organization_id, &hash(&secret), &hostname, &approved, &ephemeral, &now],
         )
         .await
         .map_err(|e| Error::Storage(format!("store the node: {e}")))?;
@@ -595,6 +606,7 @@ impl Store for Postgres {
                 approved,
                 enrolled_at: now,
                 revoked_at: None,
+                ephemeral,
             },
             secret,
         })
@@ -604,13 +616,14 @@ impl Store for Postgres {
         let client = self.pool.get().await?;
         let row = client
             .query_opt(
-                "SELECT node_id, organization_id, hostname, approved, enrolled_at, revoked_at, secret_hash FROM node_credentials WHERE node_id = $1",
+                "SELECT node_id, organization_id, hostname, approved, enrolled_at, revoked_at, ephemeral, secret_hash FROM node_credentials WHERE node_id = $1",
                 &[&node_id],
             )
             .await?
             .ok_or(Error::UnknownNode)?;
         let revoked_at: Option<DateTime<Utc>> = row.get(5);
-        let stored: String = row.get(6);
+        let ephemeral: bool = row.get(6);
+        let stored: String = row.get(7);
         if revoked_at.is_some() || !same(&stored, &hash(secret)) {
             return Err(Error::UnknownNode);
         }
@@ -621,6 +634,7 @@ impl Store for Postgres {
             approved: row.get(3),
             enrolled_at: row.get(4),
             revoked_at,
+            ephemeral,
         })
     }
 
@@ -628,7 +642,7 @@ impl Store for Postgres {
         let client = self.pool.get().await?;
         let rows = client
             .query(
-                "SELECT node_id, organization_id, hostname, approved, enrolled_at, revoked_at FROM node_credentials ORDER BY node_id",
+                "SELECT node_id, organization_id, hostname, approved, enrolled_at, revoked_at, ephemeral FROM node_credentials ORDER BY node_id",
                 &[],
             )
             .await?;
@@ -641,6 +655,7 @@ impl Store for Postgres {
                 approved: row.get(3),
                 enrolled_at: row.get(4),
                 revoked_at: row.get(5),
+                ephemeral: row.get(6),
             })
             .collect())
     }
@@ -743,5 +758,40 @@ mod tests {
             "box-3"
         );
         assert!(node_id("box", true, |id| taken.contains(&id)).is_err());
+    }
+
+    #[tokio::test]
+    async fn ephemeral_flag_propagates_from_token_to_credential_and_survives_revoke() {
+        let store = Memory::new("cmd-0123456789abcdef");
+        let now = Utc::now();
+        let issued = store
+            .issue_tokens(
+                TokenRequest {
+                    organization_id: "acme".into(),
+                    node_name: "eph-1".into(),
+                    count: 1,
+                    ttl: Duration::minutes(10),
+                    ephemeral: true,
+                    ..TokenRequest::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let redemption = store
+            .redeem(&issued[0].token, "eph-1", "host", now)
+            .await
+            .unwrap();
+        assert!(redemption.credential.ephemeral);
+        let authed = store
+            .authenticate("eph-1", &redemption.secret)
+            .await
+            .unwrap();
+        assert!(authed.ephemeral);
+        store.revoke("eph-1", now).await.unwrap();
+        let creds = store.credentials().await.unwrap();
+        let cred = creds.iter().find(|c| c.node_id == "eph-1").unwrap();
+        assert!(cred.ephemeral);
+        assert!(cred.revoked_at.is_some());
     }
 }

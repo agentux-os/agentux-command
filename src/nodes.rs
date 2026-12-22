@@ -444,6 +444,12 @@ impl Registry {
         self.stored(node);
     }
 
+    /// Removes a node from the in-memory registry (used when revoking
+    /// ephemeral worker nodes so autoscaling churn does not accumulate).
+    pub fn remove(&self, id: &str) -> Option<Node> {
+        self.lock().remove(id)
+    }
+
     /// Replaces a node's cached runs with a snapshot checkpoint's complete
     /// run inventory: runs the node no longer reports go, new ones appear.
     pub fn replace_runs(
@@ -1281,5 +1287,20 @@ mod tests {
             !node.runs.contains_key("r1"),
             "the oldest finished run goes first"
         );
+    }
+
+    #[test]
+    fn remove_evicts_node_from_registry() {
+        let registry = Registry::new();
+        registry.hello(Node {
+            id: "eph-1".into(),
+            organization_id: "acme".into(),
+            ..Node::default()
+        });
+        assert!(registry.get("eph-1").is_some());
+        let removed = registry.remove("eph-1");
+        assert_eq!(removed.map(|n| n.id), Some("eph-1".into()));
+        assert!(registry.get("eph-1").is_none());
+        assert!(registry.remove("eph-1").is_none());
     }
 }

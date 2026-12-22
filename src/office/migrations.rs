@@ -98,6 +98,10 @@ const FILES: &[(&str, &str)] = &[
         "023_node_certificates.sql",
         include_str!("../../migrations/023_node_certificates.sql"),
     ),
+    (
+        "024_ephemeral_nodes.sql",
+        include_str!("../../migrations/024_ephemeral_nodes.sql"),
+    ),
 ];
 
 /// The migration whose tables are folded from the retained event log.
@@ -196,7 +200,8 @@ mod tests {
         assert_eq!(
             migration_versions(),
             vec![
-                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23
+                1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23,
+                24
             ]
         );
     }

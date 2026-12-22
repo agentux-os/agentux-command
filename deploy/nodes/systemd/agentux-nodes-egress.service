@@ -1,0 +1,9 @@
+[Unit]
+Description=Apply AgentUX autonomous node egress allowlist (nftables)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/var/lib/agentux/nodes/egress.env
+ExecStart=/usr/libexec/agentux-command/egress-nodes.sh apply

@@ -62,6 +62,8 @@ async fn seed_run(store: &missions::Memory, run_id: &str) {
             scheduled_for: None,
             steps: BTreeMap::new(),
             error: String::new(),
+            waiting_reason: String::new(),
+            waiting_requirements: None,
             run_at: None,
             created_by: Actor::of("operator:test"),
             created_at: Utc::now(),

@@ -25,6 +25,8 @@ COMMAND_ENV=${COMMAND_ENV:-/var/lib/agentux/command/command.env}
 EGRESS_FILE=${EGRESS_FILE:-/var/lib/agentux/command/egress.conf}
 COMMAND_IP=${COMMAND_IP:-10.89.42.10}
 COMMAND_SUBNET=${COMMAND_SUBNET:-10.89.42.0/24}
+COMMAND_NODES_IP=${COMMAND_NODES_IP:-}
+NODES_SUBNET=${NODES_SUBNET:-10.89.43.0/24}
 POSTGRES_CONTAINER=${POSTGRES_CONTAINER:-agentux-command-postgres}
 TABLE=agentux_command_egress
 
@@ -106,6 +108,14 @@ ruleset() {
     echo "        type filter hook forward priority filter - 10; policy accept;"
     echo "        ip saddr $COMMAND_IP ct state established,related accept"
     echo "        ip saddr $COMMAND_IP ip daddr $COMMAND_SUBNET accept"
+    if [ -n "$COMMAND_NODES_IP" ]; then
+        echo "        ip saddr $COMMAND_NODES_IP ct state established,related accept"
+        echo "        ip saddr $COMMAND_IP ip daddr $NODES_SUBNET ct state established,related accept"
+        echo "        ip saddr $COMMAND_NODES_IP limit rate 6/minute log prefix \"agentux-command nodes egress drop: \""
+        echo "        ip saddr $COMMAND_NODES_IP drop"
+        echo "        ip saddr $COMMAND_IP ip daddr $NODES_SUBNET limit rate 6/minute log prefix \"agentux-command nodes egress drop: \""
+        echo "        ip saddr $COMMAND_IP ip daddr $NODES_SUBNET drop"
+    fi
     echo "        ip saddr $COMMAND_IP ip daddr @allowed accept"
     echo "        ip saddr $COMMAND_IP limit rate 6/minute log prefix \"agentux-command egress drop: \""
     echo "        ip saddr $COMMAND_IP drop"
