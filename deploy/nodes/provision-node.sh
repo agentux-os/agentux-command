@@ -36,6 +36,8 @@ Auth & security:
                               and mounted into nodes via SSL_CERT_FILE
   --units-dir <dir>           Quadlet dir (default: /etc/containers/systemd/agentux-nodes)
   --image <ref>               Optional @sha256:-pinned agentux-node image reference
+  --ephemeral                 Issue ephemeral enrollment token(s) and enable
+                              AGENTUX_NODE_DRAIN_UNTIL_IDLE=1 (auto-archived on revoke)
   --dry-run                   Validate arguments and show planned actions only
   -h, --help                  Show this help
 EOF
@@ -57,6 +59,7 @@ ttl_minutes=10
 ca_bundle=""
 units_dir="/etc/containers/systemd/agentux-nodes"
 image_ref=""
+ephemeral=0
 dry_run=0
 
 while (($# > 0)); do
@@ -72,6 +75,7 @@ while (($# > 0)); do
         --ca-bundle) ca_bundle="${2:-}"; shift 2 ;;
         --units-dir) units_dir="${2:-}"; shift 2 ;;
         --image) image_ref="${2:-}"; shift 2 ;;
+        --ephemeral) ephemeral=1; shift ;;
         --dry-run) dry_run=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1" ;;
@@ -146,7 +150,8 @@ fi
 if ((dry_run == 1)); then
     printf 'DRY RUN: would provision %d node(s) for organization %s against %s\n' \
         "${#names[@]}" "$org" "$command_url"
-    printf '  tokenVersion=2 (auxe2_), count=1 per node, ttlMinutes=%d, requireApproval=false\n' "$ttl_minutes"
+    printf '  tokenVersion=2 (auxe2_), count=1 per node, ttlMinutes=%d, requireApproval=false, ephemeral=%s\n' \
+        "$ttl_minutes" "$( ((ephemeral == 1)) && echo true || echo false )"
     printf '  unitsDir=%s\n' "$units_dir"
     if [[ -n "$trust_anchor" ]]; then
         printf '  trustAnchor verification enabled (in-process)\n'
@@ -194,11 +199,16 @@ for name in "${names[@]}"; do
     dropin_dir="${units_dir}/agentux-node@${name}.container.d"
     dropin_file="${dropin_dir}/10-enrollment.conf"
 
+    ephemeral_json=false
+    if ((ephemeral == 1)); then
+        ephemeral_json=true
+    fi
     payload="$(jq -n \
         --arg org "$org" \
         --arg name "$name" \
         --argjson ttl "$ttl_minutes" \
-        '{organizationId: $org, nodeName: $name, count: 1, tokenVersion: 2, ttlMinutes: $ttl, requireApproval: false}')"
+        --argjson ephemeral "$ephemeral_json" \
+        '{organizationId: $org, nodeName: $name, count: 1, tokenVersion: 2, ttlMinutes: $ttl, requireApproval: false, ephemeral: $ephemeral}')"
 
     response="$(printf 'header = "Authorization: Bearer %s"\n' "$service_token" \
         | curl -fsS "${curl_ca_args[@]}" --config - \
@@ -228,6 +238,9 @@ for name in "${names[@]}"; do
         fi
         if [[ -n "$image_ref" ]]; then
             printf 'Image=%s\n' "$image_ref"
+        fi
+        if ((ephemeral == 1)); then
+            printf 'Environment=AGENTUX_NODE_DRAIN_UNTIL_IDLE=1\n'
         fi
         if [[ -n "$ca_bundle" ]]; then
             printf 'Volume=%s:/run/agentux-ca/ca-bundle.crt:ro,Z\n' "$ca_bundle"

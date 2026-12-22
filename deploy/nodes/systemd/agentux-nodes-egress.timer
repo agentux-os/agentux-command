@@ -1,0 +1,10 @@
+[Unit]
+Description=Refresh AgentUX autonomous node egress allowlist every 5 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=5min
+Unit=agentux-nodes-egress.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,21 @@
+# Allowed outbound HTTPS hosts (or IPv4 addresses/CIDRs) for autonomous
+# agentux-node containers (ADR 0024 / ADR 0032 Phase 3).
+# Copy to /var/lib/agentux/nodes/nodes-egress.conf and edit as needed.
+# One entry per line; # starts a comment.
+#
+# Note: Hosts behind CDNs rotate IPs frequently. If calls fail between timer
+# runs, pin the provider's published IPv4 CIDR ranges instead of hostnames.
+
+# LLM provider APIs
+api.anthropic.com
+api.openai.com
+
+# Git forge
+github.com
+
+# Package registries
+registry.npmjs.org
+crates.io
+static.crates.io
+pypi.org
+files.pythonhosted.org

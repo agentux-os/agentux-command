@@ -1,0 +1,16 @@
+[Unit]
+Description=AgentUX External Autonomous Node Scaler (ADR 0032)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+EnvironmentFile=/var/lib/agentux-scaler/scaler.env
+ExecStart=/usr/libexec/agentux-scaler/agentux-scaler.sh
+Restart=on-failure
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -93,6 +93,8 @@ async fn authorized_metrics_scrape_exposes_process_and_service_metrics_without_s
             scheduled_for: None,
             steps: BTreeMap::new(),
             error: String::new(),
+            waiting_reason: String::new(),
+            waiting_requirements: None,
             run_at: None,
             created_by: Actor::of("service-token:private-actor"),
             created_at: now,

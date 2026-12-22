@@ -53,6 +53,12 @@ pub const COMPLETED: &str = "completed";
 pub const FAILED: &str = "failed";
 pub const CANCELLED: &str = "cancelled";
 
+pub const WAIT_CAPACITY: &str = "capacity";
+pub const WAIT_NODE_UNAVAILABLE: &str = "node_unavailable";
+pub const WAIT_HUMAN_GATE: &str = "human_gate";
+pub const WAIT_NODE_CONFIRMATION: &str = "node_confirmation";
+pub const WAIT_DELEGATION: &str = "delegation";
+
 /// What a run is asked to do: the repository and prompt its agent steps
 /// start from, and optionally the node to run on.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -169,6 +175,13 @@ pub struct Run {
     pub steps: BTreeMap<String, Step>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub error: String,
+    /// Why the run is currently waiting (`capacity`, `node_unavailable`,
+    /// `human_gate`, `node_confirmation`, `delegation`); empty otherwise.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub waiting_reason: String,
+    /// Placement requirements when `waiting_reason == "capacity"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_requirements: Option<Requirements>,
     /// When the engine looks at the run next, if it has to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_at: Option<DateTime<Utc>>,
@@ -432,7 +445,8 @@ pub enum NodeError {
 /// What a mission asks of the node that runs it: the organization
 /// definition's `missions[].node_requirements`. Only facts a node reports
 /// over AUXP can be required.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
 pub struct Requirements {
     /// Agent CLIs (harness ids from `harness.status`) the node must have
     /// installed and not signed out of.
@@ -664,6 +678,8 @@ impl Engine {
             scheduled_for: identity.scheduled_for,
             steps: BTreeMap::new(),
             error: String::new(),
+            waiting_reason: String::new(),
+            waiting_requirements: None,
             run_at: None,
             created_by: actor.clone(),
             created_at: now,
@@ -692,6 +708,10 @@ impl Engine {
         event_type: &str,
         actor: Option<Value>,
     ) -> Result<Run, Error> {
+        if run.status != WAITING {
+            run.waiting_reason.clear();
+            run.waiting_requirements = None;
+        }
         run.revision += 1;
         run.updated_at = Utc::now();
         self.store.save(&run).await?;
@@ -898,14 +918,23 @@ impl Engine {
                 }
                 if let Err(why) = nodes.suits(&run.organization_id, &node, &requirements) {
                     return self
-                        .wait_for_node(run, &format!("the selected node {why}"))
+                        .wait_for_node(
+                            run,
+                            &format!("the selected node {why}"),
+                            WAIT_NODE_UNAVAILABLE,
+                            None,
+                        )
                         .await;
                 }
                 (node, "selected by the operator".to_string())
             } else {
                 match nodes.place(&run.organization_id, &requirements) {
                     Ok(placement) => (placement.node_id, placement.reason),
-                    Err(why) => return self.wait_for_node(run, &why).await,
+                    Err(why) => {
+                        return self
+                            .wait_for_node(run, &why, WAIT_CAPACITY, Some(requirements))
+                            .await;
+                    }
                 }
             }
         };
@@ -972,12 +1001,17 @@ impl Engine {
                 run.run_at = Some(now + Duration::seconds(RECONCILE_AFTER));
                 self.commit(run, "mission.run.dispatched", None).await
             }
-            Err(NodeError::Unreachable(why)) => self.wait_for_node(run, &why).await,
+            Err(NodeError::Unreachable(why)) => {
+                self.wait_for_node(run, &why, WAIT_NODE_UNAVAILABLE, None)
+                    .await
+            }
             Err(NodeError::Held(why)) => {
                 state.status = "held".into();
                 state.node_id = node.clone();
                 run.steps.insert(run.step.clone(), state);
                 run.status = WAITING.into();
+                run.waiting_reason = WAIT_NODE_CONFIRMATION.into();
+                run.waiting_requirements = None;
                 run.error =
                     format!("waiting for someone at node {node} to confirm the step ({why})");
                 run.run_at = None;
@@ -1005,12 +1039,24 @@ impl Engine {
         self.commit(run, "mission.run.step_failed", None).await
     }
 
-    async fn wait_for_node(&self, mut run: Run, why: &str) -> Result<Run, Error> {
-        if run.status == WAITING && run.error == why && run.run_at.is_some_and(|at| at > Utc::now())
+    async fn wait_for_node(
+        &self,
+        mut run: Run,
+        why: &str,
+        reason: &str,
+        requirements: Option<Requirements>,
+    ) -> Result<Run, Error> {
+        if run.status == WAITING
+            && run.error == why
+            && run.waiting_reason == reason
+            && run.waiting_requirements == requirements
+            && run.run_at.is_some_and(|at| at > Utc::now())
         {
             return Ok(run);
         }
         run.status = WAITING.into();
+        run.waiting_reason = reason.into();
+        run.waiting_requirements = requirements;
         run.error = why.into();
         run.run_at = Some(Utc::now() + Duration::seconds(RETRY_NODE_AFTER));
         self.commit(run, "mission.run.waiting", None).await
@@ -1067,6 +1113,8 @@ impl Engine {
             },
         );
         run.status = WAITING.into();
+        run.waiting_reason = WAIT_HUMAN_GATE.into();
+        run.waiting_requirements = None;
         run.run_at = None;
         let run = self.commit(run, "mission.run.gate_waiting", None).await?;
         self.record_gate(run, document, spec).await
@@ -1466,6 +1514,8 @@ impl Engine {
                         .wait_for_node(
                             run,
                             &format!("waiting: {in_flight} delegations are in flight in this organization"),
+                            WAIT_DELEGATION,
+                            None,
                         )
                         .await;
                 }

@@ -1149,6 +1149,14 @@ async fn a_run_waits_with_a_reason_until_a_node_meets_the_mission_requirements()
         .await
         .unwrap();
     assert_eq!(run.status, "waiting");
+    assert_eq!(run.waiting_reason, missions::WAIT_CAPACITY);
+    assert_eq!(
+        run.waiting_requirements,
+        Some(Requirements {
+            harnesses: vec!["codex".into()],
+            node_kind: None,
+        })
+    );
     assert_eq!(
         run.error,
         "no connected node of the organization can take the run: node-1 does not report harness codex"
@@ -1171,6 +1179,8 @@ async fn a_run_waits_with_a_reason_until_a_node_meets_the_mission_requirements()
     waiting.run_at = Some(Utc::now());
     let run = w.engine.advance(waiting, &node).await.unwrap();
     assert_eq!(run.status, "running");
+    assert_eq!(run.waiting_reason, "");
+    assert_eq!(run.waiting_requirements, None);
     assert_eq!(run.steps["implement"].node_id, "node-1");
     assert_eq!(run.steps["implement"].placement, "least busy eligible node");
     assert_eq!(node.sent("run.start").len(), 1);
@@ -1191,6 +1201,8 @@ async fn an_explicit_node_that_misses_the_requirements_is_waited_for_not_replace
         .await
         .unwrap();
     assert_eq!(run.status, "waiting");
+    assert_eq!(run.waiting_reason, missions::WAIT_NODE_UNAVAILABLE);
+    assert_eq!(run.waiting_requirements, None);
     assert_eq!(
         run.error,
         "the selected node is signed out of harness codex"
@@ -1208,4 +1220,195 @@ async fn an_explicit_node_that_misses_the_requirements_is_waited_for_not_replace
     let run = w.engine.advance(waiting, &node).await.unwrap();
     assert_eq!(run.status, "running");
     assert_eq!(run.steps["implement"].placement, "selected by the operator");
+}
+
+#[tokio::test]
+async fn capacity_queue_api_and_metrics_separate_capacity_from_other_waits() {
+    let metrics_token = "0123456789abcdef0123456789abcdef";
+    let handler = Handler::new().with_metrics_token(metrics_token).unwrap();
+    let scaler_token = handler
+        .service_tokens()
+        .issue(
+            agentux_command::auth::TokenRequest {
+                name: "scaler".into(),
+                organization_id: "acme".into(),
+                capabilities: vec!["node.enroll".into()],
+                ..Default::default()
+            },
+            Utc::now(),
+        )
+        .await
+        .unwrap()
+        .secret;
+    let app = handler.router();
+
+    let mut doc = definition("acme");
+    doc["missions"][0]["node_requirements"] = json!({
+        "harnesses": ["codex"],
+        "node_kind": "autonomous_container"
+    });
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/organizations/acme/definitions",
+        "demo-leader",
+        Some(doc),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, _) = call(
+        &app,
+        "POST",
+        "/v1/organizations/acme/definitions/1/publish",
+        "demo-leader",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // No connected node -> waiting with reason "capacity".
+    let (status, started) = call(
+        &app,
+        "POST",
+        "/v1/organizations/acme/runs",
+        "demo-leader",
+        Some(json!({
+            "missionId": "ship",
+            "repository": "https://github.com/acme/repo",
+            "prompt": "do work"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(started["status"], "waiting");
+    assert_eq!(started["waitingReason"], "capacity");
+
+    // Scaler token with node.enroll can query its org's queue.
+    let (status, body) = call(
+        &app,
+        "GET",
+        "/v1/organizations/acme/capacity-queue",
+        &scaler_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["organizationId"], "acme");
+    assert_eq!(body["waitingCapacityRuns"], 1);
+    assert_eq!(body["byRequirement"][0]["nodeKind"], "autonomous_container");
+    assert_eq!(body["byRequirement"][0]["harnesses"], json!(["codex"]));
+    assert_eq!(body["byRequirement"][0]["waitingRuns"], 1);
+    assert_eq!(body["autonomousNodes"], json!([]));
+
+    // Same scaler token is forbidden on another organization.
+    let (status, _) = call(
+        &app,
+        "GET",
+        "/v1/organizations/other/capacity-queue",
+        &scaler_token,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // /metrics exposes fixed-label waiting reason counts.
+    let response = tower::ServiceExt::oneshot(
+        app,
+        axum::http::Request::builder()
+            .uri("/metrics")
+            .header("authorization", format!("Bearer {metrics_token}"))
+            .body(axum::body::Body::empty())
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(text.contains("command_mission_runs_waiting{reason=\"capacity\"} 1"));
+    assert!(text.contains("command_mission_runs_waiting{reason=\"human_gate\"} 0"));
+    assert!(!text.contains("acme"));
+}
+
+#[tokio::test]
+async fn ephemeral_node_revoke_evicts_and_archives_until_include_archived() {
+    let handler = Handler::new();
+    let app = handler.router();
+
+    let (status, issued) = call(
+        &app,
+        "POST",
+        "/v1/enrollment-tokens",
+        "demo-leader",
+        Some(json!({
+            "organizationId": "acme",
+            "nodeName": "auto-1",
+            "count": 1,
+            "ttlMinutes": 10,
+            "ephemeral": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let token = issued["tokens"][0]["token"].as_str().unwrap().to_string();
+
+    let (status, enrolled) = call(
+        &app,
+        "POST",
+        "/v1/enroll",
+        "",
+        Some(json!({
+            "token": token,
+            "nodeName": "auto-1",
+            "hostname": "container-1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(enrolled["nodeId"], "auto-1");
+
+    // Visible in enrollments before revocation.
+    let (status, list) = call(&app, "GET", "/v1/enrollments", "demo-leader", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        list["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["nodeId"] == "auto-1" && n["ephemeral"] == true)
+    );
+
+    // Revoke the ephemeral node.
+    let (status, _) = call(&app, "POST", "/v1/nodes/auto-1/revoke", "demo-leader", None).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Hidden from default listings, still visible with includeArchived=true.
+    let (status, default_list) = call(&app, "GET", "/v1/enrollments", "demo-leader", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !default_list["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["nodeId"] == "auto-1")
+    );
+
+    let (status, archived_list) = call(
+        &app,
+        "GET",
+        "/v1/enrollments?includeArchived=true",
+        "demo-leader",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        archived_list["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n["nodeId"] == "auto-1")
+    );
 }

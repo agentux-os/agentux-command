@@ -817,6 +817,8 @@ mod tests {
             scheduled_for: None,
             steps,
             error: "node-7 at /home/x failed".into(),
+            waiting_reason: String::new(),
+            waiting_requirements: None,
             run_at: None,
             created_by: Actor::of("x"),
             created_at: Utc::now(),
