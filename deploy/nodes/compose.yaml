@@ -1,0 +1,165 @@
+# Portable Compose bundle showing all three AgentUX fleet modes (ADR 0032):
+#
+#   1. Workstations only (default):
+#        podman compose -f deploy/nodes/compose.yaml up -d
+#   2. Autonomous container nodes (opt-in profile; one service/token/volume per node):
+#        podman compose -f deploy/nodes/compose.yaml --profile autonomous-nodes up -d
+#   3. Hybrid (both human workstations and autonomous container nodes enroll to Command).
+#
+# IMPORTANT: Do NOT use `--scale agentux-node=N` with a shared enrollment token
+# or volume. Enrollment tokens are single-use (enroll.rs) and each node needs
+# its own persistent /var/lib/agentux-node volume. Add explicit services
+# (agentux-node-1, agentux-node-2, ...) with distinct secrets and volumes.
+#
+# Phase 1 evaluation scope (ADR 0024): until host egress allowlist filtering
+# blocks command-internal, RFC1918/ULA, cloud metadata (169.254.0.0/16), and
+# inter-node traffic, autonomous nodes are for trusted repositories / evaluation.
+
+name: agentux
+
+networks:
+  command-internal:
+    internal: true
+  command-nodes: {}
+
+volumes:
+  postgres-data:
+  nats-data:
+  agentux-node-1-data:
+  #agentux-node-2-data:
+
+secrets:
+  postgres_password:
+    file: ./secrets/postgres-password
+  command_signing_key:
+    file: ./secrets/command-signing-key
+  command_node_ca_cert:
+    file: ./secrets/command-node-ca-certificate
+  command_node_ca_key:
+    file: ./secrets/command-node-ca-key
+  command_tls_cert:
+    file: ./secrets/command.crt
+  command_tls_key:
+    file: ./secrets/command.key
+  node_1_enrollment_token:
+    file: ./secrets/node-1-enrollment-token
+  #node_2_enrollment_token:
+  #  file: ./secrets/node-2-enrollment-token
+
+services:
+  postgres:
+    image: docker.io/library/postgres:16
+    networks: [command-internal]
+    environment:
+      POSTGRES_DB: agentux
+      POSTGRES_USER: agentux
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    secrets: [postgres_password]
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U agentux -d agentux"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  nats:
+    image: docker.io/library/nats:2.10
+    command: ["-js", "--store_dir", "/data"]
+    networks: [command-internal]
+    volumes:
+      - nats-data:/data
+
+  command:
+    image: ghcr.io/agentux-os/agentux-command:0.4.3
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - command-internal
+      - command-nodes
+    ports:
+      - "127.0.0.1:8080:8080"
+    environment:
+      AGENTUX_COMMAND_ADDR: ":8080"
+      AGENTUX_COMMAND_DATABASE_URL: "postgres://agentux@postgres:5432/agentux?sslmode=disable"
+      AGENTUX_COMMAND_PUBLIC_URL: "${AGENTUX_COMMAND_PUBLIC_URL:-https://command:8080}"
+      AGENTUX_COMMAND_TLS_CERT_FILE: /run/secrets/command_tls_cert
+      AGENTUX_COMMAND_TLS_KEY_FILE: /run/secrets/command_tls_key
+      AGENTUX_COMMAND_SIGNING_KEY_FILE: /run/secrets/command_signing_key
+      AGENTUX_COMMAND_NODE_CA_CERTIFICATE_FILE: /run/secrets/command_node_ca_cert
+      AGENTUX_COMMAND_NODE_CA_KEY_FILE: /run/secrets/command_node_ca_key
+    secrets:
+      - source: postgres_password
+        target: /run/secrets/postgres_password
+        mode: 0400
+      - source: command_signing_key
+        target: /run/secrets/command_signing_key
+        uid: "10001"
+        mode: 0400
+      - source: command_node_ca_cert
+        target: /run/secrets/command_node_ca_cert
+        uid: "10001"
+        mode: 0444
+      - source: command_node_ca_key
+        target: /run/secrets/command_node_ca_key
+        uid: "10001"
+        mode: 0400
+      - source: command_tls_cert
+        target: /run/secrets/command_tls_cert
+        uid: "10001"
+        mode: 0444
+      - source: command_tls_key
+        target: /run/secrets/command_tls_key
+        uid: "10001"
+        mode: 0400
+
+  agentux-node-1:
+    profiles: ["autonomous-nodes"]
+    # Pin by @sha256: digest for production builds.
+    image: ghcr.io/agentux-os/agentux-node:latest
+    hostname: node-worker-1
+    depends_on:
+      - command
+    networks:
+      - command-nodes
+    user: "10002:10002"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs:
+      - /tmp:rw,nosuid,nodev
+      - /var/tmp:rw,nosuid,nodev
+      - /run:rw,nosuid,nodev
+    mem_limit: 4g
+    cpus: 2.0
+    pids_limit: 512
+    stop_grace_period: 120s
+    environment:
+      AGENTUX_COMMAND_URL: "https://command:8080"
+      AGENTUX_NODE_ID: "worker-1"
+      AGENTUX_NODE_KIND: "autonomous_container"
+      AGENTUX_NODE_MAX_ACTIVE_RUNS: "2"
+      AGENTUX_NODE_DRAIN_TIMEOUT: "90"
+      CREDENTIALS_DIRECTORY: /run/agentux-credentials
+      # Mount a combined CA bundle (public roots + org CA) when using a private CA:
+      #SSL_CERT_FILE: /run/agentux-ca/ca-bundle.crt
+      #AGENTUX_COMMAND_TRUST_ANCHOR: "<anchor from keys.sh anchor>"
+    secrets:
+      - source: node_1_enrollment_token
+        target: /run/secrets/agentux-node-enrollment-token
+        uid: "10002"
+        mode: 0400
+    volumes:
+      - agentux-node-1-data:/var/lib/agentux-node:Z
+      - ./node-policy.yaml:/etc/agentux/node-policy.yaml:ro,Z
+      # Mount provider API keys and MCP secrets as 0400 files (never env vars):
+      # - ./secrets/node-1-credentials:/run/agentux-credentials:ro,Z
+      # Mount combined CA bundle if using a private Command CA:
+      # - ./secrets/ca-bundle.crt:/run/agentux-ca/ca-bundle.crt:ro,Z
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    restart: unless-stopped

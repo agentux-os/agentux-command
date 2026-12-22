@@ -1,0 +1,16 @@
+# Optional Quadlet drop-in for single-host deployments where autonomous nodes
+# on agentux-nodes.network connect to Command's TLS endpoint directly without
+# an external reverse proxy (ADR 0032).
+#
+# Copy to:
+#   /etc/containers/systemd/agentux-command/agentux-command.container.d/20-nodes-network.conf
+#
+# Important:
+# - PostgreSQL and NATS remain ONLY on agentux-command.network.
+# - Command's TLS certificate SAN must include the hostname nodes dial.
+# - Because deploy/scripts/egress.sh currently filters only ip saddr 10.89.42.10,
+#   also add host firewall/nftables rules blocking Command-initiated outbound
+#   traffic on the agentux-nodes interface/subnet (allow only
+#   `ct state established,related` replies there).
+[Container]
+Network=agentux-nodes.network

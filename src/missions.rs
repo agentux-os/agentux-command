@@ -437,6 +437,8 @@ pub struct Requirements {
     /// Agent CLIs (harness ids from `harness.status`) the node must have
     /// installed and not signed out of.
     pub harnesses: Vec<String>,
+    /// Optional required node kind (`workstation` or `autonomous_container`).
+    pub node_kind: Option<String>,
 }
 
 impl Requirements {
@@ -458,7 +460,14 @@ impl Requirements {
                 ids
             })
             .unwrap_or_default();
-        Self { harnesses }
+        let node_kind = mission
+            .and_then(|m| m["node_requirements"]["node_kind"].as_str())
+            .filter(|k| matches!(*k, "workstation" | "autonomous_container"))
+            .map(str::to_string);
+        Self {
+            harnesses,
+            node_kind,
+        }
     }
 }
 

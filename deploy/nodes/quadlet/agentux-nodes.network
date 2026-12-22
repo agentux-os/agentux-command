@@ -1,0 +1,10 @@
+[Network]
+# Dedicated network for autonomous agentux-node containers (ADR 0032).
+# Kept separate from agentux-command.network (10.89.42.0/24) so worker nodes
+# cannot reach PostgreSQL or NATS directly.
+#
+# Multi-organization deployments should create one network per organization
+# (e.g. agentux-nodes-<org>.network) rather than sharing this subnet.
+NetworkName=agentux-nodes
+Subnet=10.89.43.0/24
+Gateway=10.89.43.1
