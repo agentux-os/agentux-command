@@ -154,9 +154,12 @@ pub struct Oidc {
 }
 
 /// A path on this server, or `/`: never another site (no open redirect).
+/// Browsers read `\` as `/` and drop tabs and line breaks before they
+/// resolve an address, so neither may be in it.
 fn local_path(return_to: &str) -> String {
-    let ok =
-        return_to.starts_with('/') && !return_to.starts_with("//") && !return_to.contains('\\');
+    let ok = return_to.starts_with('/')
+        && !return_to.starts_with("//")
+        && !return_to.contains(|c: char| c == '\\' || c.is_control());
     if ok {
         return_to.to_string()
     } else {
@@ -428,13 +431,19 @@ mod tests {
     #[test]
     fn return_paths_stay_on_this_server() {
         assert_eq!(local_path("/console"), "/console");
+        assert_eq!(local_path("/office/?run=a%09b#c"), "/office/?run=a%09b#c");
         for other in [
             "https://evil.example",
             "//evil.example",
             "/\\evil",
             "console",
+            // Browsers drop these characters, which leaves `//evil.example`.
+            "/\t/evil.example",
+            "/\n/evil.example",
+            "/\r/evil.example",
+            "\t//evil.example",
         ] {
-            assert_eq!(local_path(other), "/", "{other}");
+            assert_eq!(local_path(other), "/", "{other:?}");
         }
     }
 
