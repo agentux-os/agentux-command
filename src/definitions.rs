@@ -42,6 +42,38 @@ pub fn requires_node_certificates(document: &Value) -> bool {
         == Some(NODE_AUTHENTICATION_CERTIFICATE)
 }
 
+/// Node IDs designated to draft mission intake proposals (agentux ADR 0028, option 1).
+pub fn intake_drafting_nodes(document: &Value) -> Vec<String> {
+    document["organization"]["intake"]["drafting_nodes"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Optional repository URL hints passed to the mission intake drafting agent.
+pub fn intake_repositories(document: &Value) -> Vec<String> {
+    document["organization"]["intake"]["repositories"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// The permission vocabulary of ADR 0015 (a role's `permissions`).
 pub const PERMISSIONS: &[&str] = &[
     "organization.read",
@@ -306,6 +338,54 @@ pub fn validate(document: &Value, organization_id: &str) -> Vec<String> {
                     "gate {:?} is human-required, but no human role holds {permission:?}",
                     text(gate, "id")
                 ));
+            }
+        }
+    }
+    if let Some(intake) = org.get("intake") {
+        match intake.as_object() {
+            None => problems.push("organization.intake must be an object".into()),
+            Some(intake) => {
+                if let Some(nodes) = intake.get("drafting_nodes") {
+                    match nodes.as_array() {
+                        None => problems
+                            .push("organization.intake.drafting_nodes must be an array".into()),
+                        Some(items) => {
+                            for (i, item) in items.iter().enumerate() {
+                                match item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                                    None => problems.push(format!(
+                                        "organization.intake.drafting_nodes[{i}] must be a non-empty string"
+                                    )),
+                                    Some(id) if !ids["nodes"].contains(id) => problems.push(
+                                        format!(
+                                            "organization.intake.drafting_nodes: node {id:?} is not in nodes"
+                                        ),
+                                    ),
+                                    Some(_) => {}
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(repos) = intake.get("repositories") {
+                    match repos.as_array() {
+                        None => problems
+                            .push("organization.intake.repositories must be an array".into()),
+                        Some(items) => {
+                            for (i, item) in items.iter().enumerate() {
+                                if item
+                                    .as_str()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .is_none()
+                                {
+                                    problems.push(format!(
+                                        "organization.intake.repositories[{i}] must be a non-empty string"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1401,5 +1481,42 @@ mod tests {
             ]
         );
         assert!(store.list("other").await.unwrap().is_empty());
+    }
+
+    #[test]
+    fn validates_organization_intake_configuration() {
+        let mut doc = example();
+        doc["organization"]["intake"] = serde_json::json!({
+            "drafting_nodes": ["node-sao-paulo"],
+            "repositories": ["https://git.example.org/acme/app.git"]
+        });
+        assert!(
+            validate(&doc, "acme").is_empty(),
+            "{:?}",
+            validate(&doc, "acme")
+        );
+        assert_eq!(intake_drafting_nodes(&doc), vec!["node-sao-paulo"]);
+        assert_eq!(
+            intake_repositories(&doc),
+            vec!["https://git.example.org/acme/app.git"]
+        );
+
+        doc["organization"]["intake"] = serde_json::json!({
+            "drafting_nodes": ["missing-node", ""],
+            "repositories": [123]
+        });
+        let problems = validate(&doc, "acme");
+        assert!(
+            problems.iter().any(|p| p.contains("missing-node")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("drafting_nodes[1]")),
+            "{problems:?}"
+        );
+        assert!(
+            problems.iter().any(|p| p.contains("repositories[0]")),
+            "{problems:?}"
+        );
     }
 }
