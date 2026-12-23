@@ -143,6 +143,11 @@ struct Setup {
 }
 
 async fn setup() -> Setup {
+    setup_at("http://command.test").await
+}
+
+/// A Command server at `public_url` with its provider.
+async fn setup_at(public_url: &str) -> Setup {
     let (key, jwk) = rsa_key();
     let (foreign_key, _) = rsa_key();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -171,7 +176,7 @@ async fn setup() -> Setup {
         issuer,
         client_id: "command".into(),
         client_secret: "s3cret".into(),
-        redirect_url: "http://command.test/v1/auth/callback".into(),
+        redirect_url: format!("{public_url}/v1/auth/callback"),
         scopes: vec!["openid".into(), "email".into(), "groups".into()],
         groups_claim: "groups".into(),
         roles,
@@ -179,7 +184,7 @@ async fn setup() -> Setup {
     .unwrap();
     let app = Handler::new()
         .with_demo_tokens(false)
-        .with_public_url("http://command.test")
+        .with_public_url(public_url)
         .with_oidc(oidc)
         .router();
     Setup { app, provider }
@@ -214,10 +219,17 @@ async fn send(
     )
 }
 
-/// Login → provider → the callback URL the browser would be sent to.
-async fn through_provider(app: &Router) -> String {
+/// Login → provider → the callback URL the browser would be sent to, and the
+/// cookie the browser got when it left.
+async fn through_provider(app: &Router) -> (String, String) {
     let (status, headers, _) = send(app, "GET", "/v1/auth/login?returnTo=/console", &[]).await;
     assert_eq!(status, StatusCode::SEE_OTHER);
+    let set = headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(
+        set.contains("HttpOnly") && set.contains("SameSite=Lax") && set.contains("Max-Age=600"),
+        "{set}"
+    );
+    let cookie = set.split(';').next().unwrap().to_string();
     let authorize = headers[header::LOCATION].to_str().unwrap();
     assert!(authorize.contains("code_challenge=") && authorize.contains("nonce="));
     let client = reqwest::Client::builder()
@@ -226,13 +238,17 @@ async fn through_provider(app: &Router) -> String {
         .unwrap();
     let answer = client.get(authorize).send().await.unwrap();
     let back = answer.headers()["location"].to_str().unwrap().to_string();
-    back.strip_prefix("http://command.test")
-        .unwrap()
-        .to_string()
+    let path = &back[back.find("/v1/auth/callback").unwrap()..];
+    (path.to_string(), cookie)
 }
 
 fn session_cookie(headers: &HeaderMap) -> String {
-    let set = headers[header::SET_COOKIE].to_str().unwrap();
+    let set = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap())
+        .find(|v| v.starts_with("agentux_session="))
+        .unwrap();
     assert!(
         set.contains("HttpOnly") && set.contains("SameSite=Lax"),
         "{set}"
@@ -243,8 +259,8 @@ fn session_cookie(headers: &HeaderMap) -> String {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_signed_in_operator_gets_a_session_with_their_groups_capabilities() {
     let s = setup().await;
-    let callback = through_provider(&s.app).await;
-    let (status, headers, body) = send(&s.app, "GET", &callback, &[]).await;
+    let (callback, started) = through_provider(&s.app).await;
+    let (status, headers, body) = send(&s.app, "GET", &callback, &[("cookie", &started)]).await;
     assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
     assert_eq!(headers[header::LOCATION], "/console");
     let cookie = session_cookie(&headers);
@@ -261,7 +277,7 @@ async fn a_signed_in_operator_gets_a_session_with_their_groups_capabilities() {
     assert_eq!(status, StatusCode::OK);
 
     // The same callback again: its state was used.
-    let (status, _, _) = send(&s.app, "GET", &callback, &[]).await;
+    let (status, _, _) = send(&s.app, "GET", &callback, &[("cookie", &started)]).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // A state-changing request on the cookie alone must come from this site.
@@ -313,8 +329,8 @@ async fn spoiled_tokens_and_unmapped_people_are_refused() {
         (Spoil::NoGroups, StatusCode::FORBIDDEN),
     ] {
         s.provider.lock().unwrap().spoil = spoil;
-        let callback = through_provider(&s.app).await;
-        let (status, headers, body) = send(&s.app, "GET", &callback, &[]).await;
+        let (callback, started) = through_provider(&s.app).await;
+        let (status, headers, body) = send(&s.app, "GET", &callback, &[("cookie", &started)]).await;
         assert_eq!(status, expected, "{spoil:?}: {body}");
         assert!(
             headers.get(header::SET_COOKIE).is_none(),
@@ -327,6 +343,65 @@ async fn spoiled_tokens_and_unmapped_people_are_refused() {
         StatusCode::BAD_REQUEST,
         "a state this server never issued"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_browser_that_started_a_sign_in_can_finish_it() {
+    let s = setup().await;
+    let (callback, started) = through_provider(&s.app).await;
+    let (_, other) = through_provider(&s.app).await;
+    let (name, _) = started.split_once('=').unwrap();
+    let (_, other_value) = other.split_once('=').unwrap();
+
+    // Another person's browser: no cookie, one from its own sign-in, or this
+    // sign-in's name with something else in it.
+    for cookies in [
+        String::new(),
+        other.clone(),
+        format!("{name}="),
+        format!("{name}={other_value}"),
+    ] {
+        let (status, headers, _) = send(&s.app, "GET", &callback, &[("cookie", &cookies)]).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{cookies}");
+        assert!(headers.get(header::SET_COOKIE).is_none(), "{cookies}");
+    }
+
+    // The attempts did not use it up, and another tab's sign-in is no trouble.
+    let both = format!("{other}; {started}");
+    let (status, headers, body) = send(&s.app, "GET", &callback, &[("cookie", &both)]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    session_cookie(&headers);
+    let cleared = format!("{name}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0");
+    assert!(
+        headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .any(|v| v == cleared.as_str()),
+        "{headers:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn over_https_sibling_domains_cannot_set_the_sign_in_cookie() {
+    let s = setup_at("https://command.test").await;
+    let (_, headers, _) = send(&s.app, "GET", "/v1/auth/login", &[]).await;
+    let set = headers[header::SET_COOKIE].to_str().unwrap();
+    assert!(
+        set.starts_with("__Host-agentux_signin_")
+            && set.contains("; Path=/;")
+            && set.ends_with("; Secure")
+            && !set.contains("Domain"),
+        "{set}"
+    );
+    let (callback, started) = through_provider(&s.app).await;
+    let plain = started.strip_prefix("__Host-").unwrap();
+    let (status, _, _) = send(&s.app, "GET", &callback, &[("cookie", plain)]).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "without the prefix");
+    let (status, headers, body) = send(&s.app, "GET", &callback, &[("cookie", &started)]).await;
+    assert_eq!(status, StatusCode::SEE_OTHER, "{body}");
+    for set in headers.get_all(header::SET_COOKIE) {
+        assert!(set.to_str().unwrap().ends_with("; Secure"), "{set:?}");
+    }
 }
 
 #[tokio::test]
