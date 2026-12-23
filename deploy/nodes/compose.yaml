@@ -126,7 +126,15 @@ services:
     user: "10002:10002"
     read_only: true
     cap_drop: ["ALL"]
-    security_opt: ["no-new-privileges:true"]
+    devices:
+      - "/dev/net/tun"
+    security_opt:
+      - "no-new-privileges:true"
+      # Required for nested bwrap --proc /proc in rootless Podman (ADR 0024).
+      # Docker Engine has no `unmask` option; its broader equivalent is
+      # `systempaths=unconfined` (and its default seccomp profile may block
+      # user namespaces), so Podman Compose is recommended.
+      - "unmask=/proc/*"
     tmpfs:
       - /tmp:rw,nosuid,nodev
       - /var/tmp:rw,nosuid,nodev
