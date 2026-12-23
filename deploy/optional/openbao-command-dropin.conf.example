@@ -1,0 +1,20 @@
+# Example Quadlet drop-in for agentux-command.container when using OpenBao Agent.
+# Copy to /etc/containers/systemd/agentux-command.container.d/openbao.conf
+#
+# Always mount DIRECTORIES, never single files: OpenBao Agent writes each
+# secret via atomic rename, replacing the inode. A single-file bind mount
+# would keep showing the old inode after rotation.
+#
+# Remove Secret=agentux-command-postgres-password from the base unit only if
+# you switch to PGPASSWORD_FILE (remember PGPASSWORD and PGPASSWORD_FILE are
+# mutually exclusive).
+
+[Unit]
+Wants=openbao-agent.service
+After=openbao-agent.service
+
+[Container]
+Volume=/run/agentux/openbao/tls:/run/agentux/openbao/tls:ro,Z
+Volume=/run/agentux/openbao/channels:/run/agentux/openbao/channels:ro,Z
+Volume=/run/agentux/openbao/a2a:/run/agentux/openbao/a2a:ro,Z
+Volume=/run/agentux/openbao/secrets:/run/agentux/openbao/secrets:ro,Z

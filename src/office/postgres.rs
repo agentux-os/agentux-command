@@ -77,7 +77,8 @@ pub async fn open_postgres(database_url: &str) -> Result<Pool, Error> {
     let mut config = tokio_postgres::Config::from_str(database_url).map_err(|_| {
         Error::Invalid("AGENTUX_COMMAND_DATABASE_URL is not a PostgreSQL URL".into())
     })?;
-    with_env_password(&mut config, std::env::var("PGPASSWORD").ok());
+    let password = crate::secrets::resolve_pgpassword().map_err(Error::Invalid)?;
+    with_env_password(&mut config, password);
     let pool = pool(config);
     let mut client = pool
         .get()

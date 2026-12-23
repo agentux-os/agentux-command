@@ -50,7 +50,14 @@ pub async fn run(
         let _ = writeln!(stderr, "AGENTUX_COMMAND_DATABASE_URL is invalid");
         return 2;
     };
-    crate::office::with_env_password(&mut config, std::env::var("PGPASSWORD").ok());
+    let password = match crate::secrets::resolve_pgpassword() {
+        Ok(password) => password,
+        Err(e) => {
+            let _ = writeln!(stderr, "{e}");
+            return 2;
+        }
+    };
+    crate::office::with_env_password(&mut config, password);
     let (mut client, connection) = match config.connect(NoTls).await {
         Ok(pair) => pair,
         Err(e) => {

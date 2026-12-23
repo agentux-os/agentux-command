@@ -24,6 +24,7 @@ pub mod outbox;
 pub mod protocol;
 pub mod report;
 pub mod schedules;
+pub mod secrets;
 pub mod server;
 pub mod sonar_reports;
 pub mod tls;

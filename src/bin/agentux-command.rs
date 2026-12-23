@@ -71,17 +71,37 @@ async fn run() -> Result<(), String> {
     let mut handler = startup
         .await
         .map_err(|_| "the database did not answer within 30 s".to_string())??;
-    let metrics_token = env("AGENTUX_COMMAND_METRICS_TOKEN");
-    if !metrics_token.is_empty() {
-        eprintln!("the protected /metrics endpoint is enabled");
-        handler = handler.with_metrics_token(&metrics_token)?;
+    match agentux_command::secrets::env_or_file(
+        "AGENTUX_COMMAND_METRICS_TOKEN",
+        "AGENTUX_COMMAND_METRICS_TOKEN_FILE",
+    )? {
+        agentux_command::secrets::EnvOrFile::Unset => {}
+        agentux_command::secrets::EnvOrFile::Value(metrics_token) => {
+            eprintln!("the protected /metrics endpoint is enabled");
+            handler = handler.with_metrics_token(&metrics_token)?;
+        }
+        agentux_command::secrets::EnvOrFile::File(path) => {
+            eprintln!("the protected /metrics endpoint is enabled");
+            handler = handler.with_metrics_token_file(path)?;
+        }
     }
     handler = handler
         .with_event_retention_enabled(!env("AGENTUX_COMMAND_EVENT_RETENTION_DAYS").is_empty());
     // Each node authenticates with its own token: node-1=token,node-2=token.
-    let tokens = parse_node_tokens(&env("AGENTUX_COMMAND_NODE_TOKENS"));
-    if !tokens.is_empty() {
-        handler = handler.with_node_tokens(tokens);
+    match agentux_command::secrets::env_or_file(
+        "AGENTUX_COMMAND_NODE_TOKENS",
+        "AGENTUX_COMMAND_NODE_TOKENS_FILE",
+    )? {
+        agentux_command::secrets::EnvOrFile::Unset => {}
+        agentux_command::secrets::EnvOrFile::Value(raw) => {
+            let tokens = parse_node_tokens(&raw);
+            if !tokens.is_empty() {
+                handler = handler.with_node_tokens(tokens);
+            }
+        }
+        agentux_command::secrets::EnvOrFile::File(path) => {
+            handler = handler.with_node_tokens_file(path)?;
+        }
     }
     if insecure_demo_tokens {
         eprintln!(
@@ -303,10 +323,21 @@ async fn run() -> Result<(), String> {
         None
     } else {
         eprintln!("events are delivered to {events_url}");
-        Some(Arc::new(agentux_command::outbox::Webhook::new(
-            &events_url,
-            std::env::var("AGENTUX_COMMAND_EVENTS_TOKEN").ok(),
-        )?))
+        let webhook = match agentux_command::secrets::env_or_file(
+            "AGENTUX_COMMAND_EVENTS_TOKEN",
+            "AGENTUX_COMMAND_EVENTS_TOKEN_FILE",
+        )? {
+            agentux_command::secrets::EnvOrFile::Unset => {
+                agentux_command::outbox::Webhook::new(&events_url, None)?
+            }
+            agentux_command::secrets::EnvOrFile::Value(token) => {
+                agentux_command::outbox::Webhook::new(&events_url, Some(token))?
+            }
+            agentux_command::secrets::EnvOrFile::File(path) => {
+                agentux_command::outbox::Webhook::with_token_file(&events_url, path)?
+            }
+        };
+        Some(Arc::new(webhook))
     };
     handler = handler.deliver_events(sink);
     // Organizations' notification channels: their secrets (webhook URLs,
@@ -636,16 +667,29 @@ fn oidc_from_env(public_url: &str) -> Result<Option<agentux_command::oidc::Oidc>
         c if c.is_empty() => "groups".to_string(),
         c => c,
     };
+    let secret_source = agentux_command::secrets::env_or_file(
+        "AGENTUX_COMMAND_OIDC_CLIENT_SECRET",
+        "AGENTUX_COMMAND_OIDC_CLIENT_SECRET_FILE",
+    )?;
+    let (client_secret, secret_file) = match secret_source {
+        agentux_command::secrets::EnvOrFile::Unset => (String::new(), None),
+        agentux_command::secrets::EnvOrFile::Value(value) => (value, None),
+        agentux_command::secrets::EnvOrFile::File(path) => (String::new(), Some(path)),
+    };
     let config = Config {
         issuer,
         client_id: env("AGENTUX_COMMAND_OIDC_CLIENT_ID"),
-        client_secret: env("AGENTUX_COMMAND_OIDC_CLIENT_SECRET"),
+        client_secret,
         redirect_url: format!("{}/v1/auth/callback", public_url.trim_end_matches('/')),
         scopes: scopes.split_whitespace().map(str::to_string).collect(),
         groups_claim,
         roles,
     };
-    Oidc::new(config).map(Some).map_err(|e| e.to_string())
+    let oidc = match secret_file {
+        Some(path) => Oidc::with_client_secret_file(config, path),
+        None => Oidc::new(config),
+    };
+    oidc.map(Some).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]

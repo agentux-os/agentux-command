@@ -1,0 +1,138 @@
+# Example OpenBao Agent configuration for AgentUX Command (agentux ADR 0030).
+# Copy to /etc/agentux/openbao-agent/agent.hcl and replace placeholders.
+#
+# Rules enforced by tests/openbao-deploy.sh:
+# - Every template block sets perms = "0600" (or "0640") and backup = false.
+# - Exactly one pkiCert template renders the TLS certificate, CA chain, and
+#   private key into a single bundle file. Point BOTH
+#   AGENTUX_COMMAND_TLS_CERT_FILE and AGENTUX_COMMAND_TLS_KEY_FILE at it.
+
+pid_file = "/tmp/openbao-agent.pid"
+
+vault {
+  address = "https://openbao.example.invalid:8200"
+  # Optional when using an internal CA not in the container trust store:
+  # ca_cert = "/etc/openbao-agent/openbao-ca.crt"
+}
+
+auto_auth {
+  method "approle" {
+    config = {
+      role_id_file_path                   = "/run/secrets/openbao-role-id"
+      secret_id_file_path                 = "/run/secrets/openbao-secret-id"
+      remove_secret_id_file_after_reading = false
+    }
+  }
+
+  # Alternative for hosts with an existing mTLS client certificate:
+  # method "cert" {
+  #   config = {
+  #     ca_cert     = "/etc/openbao-agent/openbao-ca.crt"
+  #     client_cert = "/etc/openbao-agent/host.crt"
+  #     client_key  = "/etc/openbao-agent/host.key"
+  #   }
+  # }
+}
+
+template_config {
+  static_secret_render_interval = "5m"
+  exit_on_retry_failure         = false
+}
+
+# Single pkiCert bundle for Command's native TLS listener (reloaded automatically).
+# Set BOTH in command.env:
+#   AGENTUX_COMMAND_TLS_CERT_FILE=/run/agentux/openbao/tls/command.pem
+#   AGENTUX_COMMAND_TLS_KEY_FILE=/run/agentux/openbao/tls/command.pem
+template {
+  destination = "/run/agentux/openbao/tls/command.pem"
+  perms       = "0600"
+  backup      = false
+  contents    = <<EOF
+{{- with pkiCert "pki_int/issue/agentux-command" "common_name=command.example.invalid" "alt_names=nodes.command.example.invalid" "ttl=72h" -}}
+{{ .Cert }}
+{{ .CA }}
+{{ .Key }}
+{{- end -}}
+EOF
+}
+
+# Notification channel secrets (read by Command at every send).
+template {
+  destination = "/run/agentux/openbao/channels/slack-ops"
+  perms       = "0600"
+  backup      = false
+  contents    = <<EOF
+{{- with secret "secret/data/agentux-command/channels/slack-ops" -}}
+{{ .Data.data.value }}
+{{- end -}}
+EOF
+}
+
+# External A2A peer tokens (read by Command at every outbound delegation).
+template {
+  destination = "/run/agentux/openbao/a2a/partner-agent"
+  perms       = "0600"
+  backup      = false
+  contents    = <<EOF
+{{- with secret "secret/data/agentux-command/a2a/partner-agent" -}}
+{{ .Data.data.value }}
+{{- end -}}
+EOF
+}
+
+# Phase 2 *_FILE secrets (reloaded by Command without restart, except PGPASSWORD_FILE
+# which is read when creating the database connection pool).
+template {
+  destination = "/run/agentux/openbao/secrets/oidc-client-secret"
+  perms       = "0600"
+  backup      = false
+  contents    = <<EOF
+{{- with secret "secret/data/agentux-command/oidc-client-secret" -}}
+{{ .Data.data.value }}
+{{- end -}}
+EOF
+}
+
+template {
+  destination = "/run/agentux/openbao/secrets/metrics-token"
+  perms       = "0600"
+  backup      = false
+  contents    = <<EOF
+{{- with secret "secret/data/agentux-command/metrics-token" -}}
+{{ .Data.data.value }}
+{{- end -}}
+EOF
+}
+
+template {
+  destination = "/run/agentux/openbao/secrets/events-token"
+  perms       = "0600"
+  backup      = false
+  contents    = <<EOF
+{{- with secret "secret/data/agentux-command/events-token" -}}
+{{ .Data.data.value }}
+{{- end -}}
+EOF
+}
+
+template {
+  destination = "/run/agentux/openbao/secrets/node-tokens"
+  perms       = "0600"
+  backup      = false
+  contents    = <<EOF
+{{- with secret "secret/data/agentux-command/node-tokens" -}}
+{{ .Data.data.value }}
+{{- end -}}
+EOF
+}
+
+template {
+  destination = "/run/agentux/openbao/secrets/pgpassword"
+  perms       = "0600"
+  backup      = false
+  contents    = <<EOF
+{{- with secret "secret/data/agentux-command/pgpassword" -}}
+{{ .Data.data.value }}
+{{- end -}}
+EOF
+}
