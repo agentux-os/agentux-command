@@ -717,6 +717,31 @@ approval decisions and their organization-scoped idempotency records are
 durable. Keep a verified database backup before upgrading the service image.
 The bundle runs one Command and one PostgreSQL; it is not highly available.
 
+## OpenBao (optional)
+
+Organizations that already run [OpenBao](https://openbao.org/) can supply
+Command's secrets through an optional OpenBao Agent sidecar without adding
+OpenBao to the default bundle ([agentux ADR 0030](https://github.com/agentux-os/agentux/blob/main/docs/adr/0030-command-secrets-through-openbao.md)).
+
+- The Quadlet, HCL example, drop-in, least-privilege policy, and unseal
+  recommendations live in [`deploy/optional/`](optional/README.md), outside
+  `deploy/quadlet/` and without the `agentux-command` prefix, so
+  `profile-command` neither requires its secrets nor removes the unit.
+- Templates must set `perms = "0600"` (or `"0640"`) and `backup = false`,
+  be bind-mounted as **directories** (never single files, because atomic
+  renames replace the inode), and use **one** `pkiCert` template for TLS
+  with both `AGENTUX_COMMAND_TLS_CERT_FILE` and `AGENTUX_COMMAND_TLS_KEY_FILE`
+  pointing at the same bundle file.
+- Phase 2 adds mutually exclusive `*_FILE` variants that reload on change with
+  no restart: `AGENTUX_COMMAND_OIDC_CLIENT_SECRET_FILE`,
+  `AGENTUX_COMMAND_METRICS_TOKEN_FILE`, `AGENTUX_COMMAND_EVENTS_TOKEN_FILE`,
+  and `AGENTUX_COMMAND_NODE_TOKENS_FILE`. `PGPASSWORD_FILE` is read when
+  creating the database connection pool (restart Command after rotating it).
+- KV rotations follow OpenBao Agent's `static_secret_render_interval` (`5m`
+  default); leased secrets and certificates renew before expiry. If OpenBao
+  is unreachable, the Agent keeps the last rendered files and retries so
+  Command stays up while rotations wait.
+
 ## Autonomous container nodes (fleet modes)
 
 By default this bundle runs Command for human-operated **`workstations`**. To also run headless **`autonomous-containers`** (or a **`hybrid`** fleet with both workstations and containers) using lightweight `agentux-node` OCI images, see the opt-in manifests and provisioning helper in [`deploy/nodes/`](nodes/README.md) ([ADR 0032](https://github.com/agentux-os/agentux/blob/main/docs/adr/0032-workstation-iso-and-containerized-autonomous-nodes.md)). They stay separate from `deploy/quadlet/` so workstation-only installs and `agentux-os`'s `profile-command` are unaffected. Phase 1 autonomous containers are scoped to **trusted repositories / non-production evaluation** until host-enforced egress allowlist filtering (ADR 0024) is in place.

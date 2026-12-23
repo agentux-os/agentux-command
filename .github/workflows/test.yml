@@ -74,6 +74,8 @@ jobs:
           sh tests/egress-workflow.sh
       - name: Validate the node Quadlet
         run: sh tests/nodes-quadlet.sh
+      - name: Validate the optional OpenBao Agent manifests
+        run: sh tests/openbao-deploy.sh
       - name: Validate the scaler docker driver and Compose node
         run: sh tests/nodes-scaler-compose.sh
       - name: Validate the keys script

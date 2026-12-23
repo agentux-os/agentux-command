@@ -160,6 +160,7 @@ pub struct SignedIn {
 /// A configured provider, with the sign-ins in flight.
 pub struct Oidc {
     config: Config,
+    client_secret: std::sync::Arc<crate::secrets::SecretSource<String>>,
     http: reqwest::Client,
     discovery: tokio::sync::OnceCell<Discovery>,
     jwks: Mutex<Option<(Instant, JwkSet)>>,
@@ -190,7 +191,10 @@ struct TokenAnswer {
 }
 
 impl Oidc {
-    pub fn new(config: Config) -> Result<Self, Error> {
+    fn build(
+        config: Config,
+        client_secret: std::sync::Arc<crate::secrets::SecretSource<String>>,
+    ) -> Result<Self, Error> {
         for (name, value) in [
             ("issuer", &config.issuer),
             ("client id", &config.client_id),
@@ -208,11 +212,33 @@ impl Oidc {
             .map_err(|e| Error::Config(e.to_string()))?;
         Ok(Self {
             config,
+            client_secret,
             http,
             discovery: tokio::sync::OnceCell::new(),
             jwks: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub fn new(config: Config) -> Result<Self, Error> {
+        let secret = std::sync::Arc::new(crate::secrets::SecretSource::static_value(
+            config.client_secret.clone(),
+        ));
+        Self::build(config, secret)
+    }
+
+    /// Reads the OIDC client secret from `path`, reloading when the file changes.
+    pub fn with_client_secret_file(
+        config: Config,
+        path: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, Error> {
+        let source = crate::secrets::SecretSource::from_file(
+            path.into(),
+            "AGENTUX_COMMAND_OIDC_CLIENT_SECRET_FILE",
+            crate::secrets::parse_non_empty,
+        )
+        .map_err(Error::Config)?;
+        Self::build(config, std::sync::Arc::new(source))
     }
 
     async fn discovery(&self) -> Result<&Discovery, Error> {
@@ -322,10 +348,11 @@ impl Oidc {
         }
         .ok_or(Error::UnknownState)?;
         let discovery = self.discovery().await?;
+        let client_secret = self.client_secret.get();
         let answer: TokenAnswer = self
             .http
             .post(&discovery.token_endpoint)
-            .basic_auth(&self.config.client_id, Some(&self.config.client_secret))
+            .basic_auth(&self.config.client_id, Some(&client_secret))
             .form(&[
                 ("grant_type", "authorization_code"),
                 ("code", code),

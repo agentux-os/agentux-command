@@ -108,8 +108,8 @@ struct Inner {
     registry: Registry,
     office: Arc<dyn OfficeRepository>,
     hub: Hub,
-    /// Node id to a static bearer token (AGENTUX_COMMAND_NODE_TOKENS).
-    node_tokens: HashMap<String, String>,
+    /// Node id to a static bearer token (AGENTUX_COMMAND_NODE_TOKENS or _FILE).
+    node_tokens: Arc<crate::secrets::SecretSource<HashMap<String, String>>>,
     /// Enrolled nodes and this server's instance id.
     enroll: Arc<dyn enroll::Store>,
     instance: String,
@@ -183,7 +183,7 @@ struct Inner {
     /// Process-local low-cardinality HTTP metrics.
     metrics: Arc<Metrics>,
     /// Dedicated scrape bearer token; absent means the endpoint is disabled.
-    metrics_token: Option<String>,
+    metrics_token: Option<Arc<crate::secrets::SecretSource<String>>>,
     event_sink_configured: bool,
     event_retention_enabled: bool,
     /// Where organizations' notification channels are sent (command#59),
@@ -285,15 +285,24 @@ pub struct Handler {
     inner: Inner,
 }
 
-/// Reads `node-1=token1,node-2=token2`.
+/// Reads `node-1=token1,node-2=token2` or newline-separated entries, ignoring
+/// blank lines and `#` comments.
 pub fn parse_node_tokens(text: &str) -> HashMap<String, String> {
-    text.split(',')
+    text.split([',', '\n'])
         .filter_map(|entry| {
-            let (node, token) = entry.trim().split_once('=')?;
+            let entry = entry.trim();
+            if entry.is_empty() || entry.starts_with('#') {
+                return None;
+            }
+            let (node, token) = entry.split_once('=')?;
             let (node, token) = (node.trim(), token.trim());
             (!node.is_empty() && !token.is_empty()).then(|| (node.to_string(), token.to_string()))
         })
         .collect()
+}
+
+fn parse_node_tokens_file(text: &str) -> Result<HashMap<String, String>, String> {
+    Ok(parse_node_tokens(text))
 }
 
 impl Default for Handler {
@@ -317,7 +326,7 @@ impl Handler {
                 registry: Registry::new(),
                 office,
                 hub: Hub::new(),
-                node_tokens: HashMap::new(),
+                node_tokens: Arc::new(crate::secrets::SecretSource::static_value(HashMap::new())),
                 enroll: Arc::new(memory),
                 instance,
                 open_nodes: true,
@@ -429,10 +438,28 @@ impl Handler {
     /// Enables `/metrics` for holders of a dedicated bearer token.
     pub fn with_metrics_token(mut self, token: &str) -> Result<Self, String> {
         let token = token.trim();
-        if !token.is_empty() && token.len() < 32 {
-            return Err("AGENTUX_COMMAND_METRICS_TOKEN must contain at least 32 bytes".into());
+        if token.is_empty() {
+            self.inner.metrics_token = None;
+            return Ok(self);
         }
-        self.inner.metrics_token = (!token.is_empty()).then(|| token.to_string());
+        let validated = crate::secrets::parse_metrics_token(token)?;
+        self.inner.metrics_token = Some(Arc::new(crate::secrets::SecretSource::static_value(
+            validated,
+        )));
+        Ok(self)
+    }
+
+    /// Enables `/metrics` with a bearer token loaded and reloaded from `path`.
+    pub fn with_metrics_token_file(
+        mut self,
+        path: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, String> {
+        let source = crate::secrets::SecretSource::from_file(
+            path.into(),
+            "AGENTUX_COMMAND_METRICS_TOKEN_FILE",
+            crate::secrets::parse_metrics_token,
+        )?;
+        self.inner.metrics_token = Some(Arc::new(source));
         Ok(self)
     }
 
@@ -562,8 +589,22 @@ impl Handler {
     /// Requires each listed node's protocol messages to carry its token
     /// (`Authorization: Bearer <token>`).
     pub fn with_node_tokens(mut self, tokens: HashMap<String, String>) -> Self {
-        self.inner.node_tokens = tokens;
+        self.inner.node_tokens = Arc::new(crate::secrets::SecretSource::static_value(tokens));
         self
+    }
+
+    /// Reads static per-node tokens from `path`, reloading when the file changes.
+    pub fn with_node_tokens_file(
+        mut self,
+        path: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, String> {
+        let source = crate::secrets::SecretSource::from_file(
+            path.into(),
+            "AGENTUX_COMMAND_NODE_TOKENS_FILE",
+            parse_node_tokens_file,
+        )?;
+        self.inner.node_tokens = Arc::new(source);
+        Ok(self)
     }
 
     /// This server's address (AGENTUX_COMMAND_PUBLIC_URL), which nodes
@@ -1228,7 +1269,8 @@ impl Inner {
                 Err(_) => Access::None,
             };
         }
-        if let Some(want) = self.node_tokens.get(node_id) {
+        let node_tokens = self.node_tokens.get();
+        if let Some(want) = node_tokens.get(node_id) {
             return if bool::from(got.as_bytes().ct_eq(want.as_bytes()))
                 && self
                     .registry
@@ -1240,7 +1282,7 @@ impl Inner {
                 Access::None
             };
         }
-        if self.open_nodes && self.node_tokens.is_empty() {
+        if self.open_nodes && node_tokens.is_empty() {
             if self
                 .registry
                 .get(node_id)
@@ -1547,7 +1589,7 @@ async fn livez() -> Response {
 }
 
 async fn metrics_endpoint(State(s): AppState, headers: HeaderMap) -> Response {
-    let Some(expected) = s.metrics_token.as_deref() else {
+    let Some(expected) = s.metrics_token.as_ref().map(|src| src.get()) else {
         return not_found().await;
     };
     let supplied = bearer(&headers);

@@ -1,0 +1,42 @@
+# Optional OpenBao Agent Quadlet (agentux ADR 0030, phase 1).
+#
+# Keep this unit OUTSIDE deploy/quadlet/ and WITHOUT the "agentux-command"
+# filename prefix so AgentUX OS's profile-command neither requires its Podman
+# secrets nor removes it when re-applying the command-server profile.
+#
+# Install to /etc/containers/systemd/openbao-agent.container (rootless or root
+# matching the agentux-command unit) after creating the AppRole Podman secrets
+# and /etc/agentux/openbao-agent/agent.hcl. See deploy/optional/README.md.
+
+[Unit]
+Description=OpenBao Agent rendering secrets for AgentUX Command
+After=network-online.target
+Wants=network-online.target
+
+[Container]
+# Pin by digest in production (for example ghcr.io/openbao/openbao@sha256:...).
+Image=ghcr.io/openbao/openbao:2.2.0
+ContainerName=openbao-agent
+# Match AgentUX Command's container UID/GID so 0600 rendered files are readable
+# by Command without granting group or world access.
+User=10001:10001
+ReadOnly=true
+Tmpfs=/tmp:rw,noexec,nosuid,size=16m
+NoNewPrivileges=true
+DropCapability=ALL
+Environment=HOME=/tmp
+Secret=openbao-role-id,type=mount,target=/run/secrets/openbao-role-id,uid=10001,mode=0400
+Secret=openbao-secret-id,type=mount,target=/run/secrets/openbao-secret-id,uid=10001,mode=0400
+Volume=/etc/agentux/openbao-agent:/etc/openbao-agent:ro,Z
+# Mount directories (never single files): OpenBao Agent replaces files via
+# atomic rename, which changes the inode.
+Volume=/run/agentux/openbao:/run/agentux/openbao:Z
+Exec=agent -config=/etc/openbao-agent/agent.hcl
+
+[Service]
+Restart=on-failure
+RestartSec=10s
+TimeoutStartSec=60s
+
+[Install]
+WantedBy=multi-user.target

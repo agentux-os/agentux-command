@@ -30,12 +30,14 @@ pub trait Sink: Send + Sync {
 pub struct Webhook {
     client: reqwest::Client,
     url: String,
-    token: Option<String>,
+    token: Option<Arc<crate::secrets::SecretSource<String>>>,
 }
 
 impl Webhook {
-    /// `token`, when set, goes as `Authorization: Bearer`.
-    pub fn new(url: &str, token: Option<String>) -> Result<Self, String> {
+    fn build(
+        url: &str,
+        token: Option<Arc<crate::secrets::SecretSource<String>>>,
+    ) -> Result<Self, String> {
         let parsed = url::Url::parse(url).map_err(|e| format!("events URL {url:?}: {e}"))?;
         if !matches!(parsed.scheme(), "http" | "https") {
             return Err(format!("events URL {url:?} is not http(s)"));
@@ -47,8 +49,29 @@ impl Webhook {
         Ok(Self {
             client,
             url: url.to_string(),
-            token: token.filter(|t| !t.is_empty()),
+            token,
         })
+    }
+
+    /// `token`, when set, goes as `Authorization: Bearer`.
+    pub fn new(url: &str, token: Option<String>) -> Result<Self, String> {
+        let token = token
+            .filter(|t| !t.is_empty())
+            .map(|t| Arc::new(crate::secrets::SecretSource::static_value(t)));
+        Self::build(url, token)
+    }
+
+    /// Reads the bearer token from `token_file`, reloading when the file changes.
+    pub fn with_token_file(
+        url: &str,
+        token_file: impl Into<std::path::PathBuf>,
+    ) -> Result<Self, String> {
+        let source = crate::secrets::SecretSource::from_file(
+            token_file.into(),
+            "AGENTUX_COMMAND_EVENTS_TOKEN_FILE",
+            crate::secrets::parse_non_empty,
+        )?;
+        Self::build(url, Some(Arc::new(source)))
     }
 }
 
@@ -60,7 +83,7 @@ impl Sink for Webhook {
             request = request.header("Idempotency-Key", id);
         }
         if let Some(token) = &self.token {
-            request = request.bearer_auth(token);
+            request = request.bearer_auth(token.get());
         }
         let response = request.send().await.map_err(|e| e.to_string())?;
         if response.status().is_success() {
