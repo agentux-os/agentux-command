@@ -47,7 +47,8 @@ or an independent certification.
 ## Controls verified in code and tests
 
 - OIDC uses authorization code flow with PKCE S256, state, nonce, issuer,
-  audience, expiry and JWKS signature verification. Role maps translate
+  audience, expiry and JWKS signature verification. A cookie ties each
+  sign-in to the browser that started it. Role maps translate
   provider groups into organization-scoped capabilities.
 - Browser sessions and service tokens are stored by hash, expire or can be
   revoked, and receive organization-scoped grants. Node enrollment tokens are
@@ -82,6 +83,7 @@ or an independent certification.
 |---|---|---|
 | High | `AGENTUX_COMMAND_INSECURE_DEMO_TOKENS=1` and `AGENTUX_COMMAND_INSECURE_OPEN_NODES=1` could re-enable development behavior in the PostgreSQL server, including a non-loopback deployment. | Require a separate development-mode opt-in, literal loopback binding, no public URL and no OIDC; fail before opening the database otherwise. Add startup-configuration regression tests and constrain the CI restore drill. |
 | Medium | Without a configured public URL, the CSRF origin comparison trusted client-supplied `X-Forwarded-Host` and `X-Forwarded-Proto`. A cross-origin request could make those values match its own `Origin`, subject to browser cookie behavior. | Use the configured public URL when present; otherwise compare against the request `Host` with an HTTP scheme. Never use forwarded headers for this security decision. Add a forged-forwarded-header regression test. |
+| Medium | OIDC `state` was checked against the server's pending sign-ins but not tied to a browser, so a person could be signed in to someone else's account (login CSRF). | Set a per-sign-in `HttpOnly` cookie at login (`__Host-` over HTTPS) and require it in the callback. Add regression tests with a missing and a foreign cookie. |
 
 ## Production profile review checklist
 

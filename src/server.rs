@@ -854,13 +854,26 @@ const SESSION_COOKIE: &str = "agentux_session";
 
 /// The session secret in the request's cookie, if any.
 fn session_cookie(headers: &HeaderMap) -> Option<&str> {
+    cookie(headers, SESSION_COOKIE)
+}
+
+/// The cookie that ties the sign-in `state` to the browser that started it:
+/// one per sign-in, so that two tabs can sign in at once. Over HTTPS,
+/// `__Host-` keeps sibling domains from setting it.
+fn sign_in_cookie(state: &str, https: bool) -> String {
+    let prefix = if https { "__Host-" } else { "" };
+    format!("{prefix}agentux_signin_{state}")
+}
+
+/// The value of the request's cookie `name`, if any.
+fn cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(';'))
         .filter_map(|pair| pair.trim().split_once('='))
-        .find(|(name, _)| *name == SESSION_COOKIE)
+        .find(|(found, _)| *found == name)
         .map(|(_, value)| value)
 }
 
@@ -4208,7 +4221,7 @@ async fn link_operator(
         let mut login = url::Url::parse("http://command.invalid/v1/auth/login").expect("a URL");
         login.query_pairs_mut().append_pair("returnTo", &back);
         let location = format!("{}?{}", login.path(), login.query().unwrap_or_default());
-        return Err(Box::new(redirect(&location, None)));
+        return Err(Box::new(redirect(&location, &[])));
     }
     Err(Box::new(link_page(
         StatusCode::UNAUTHORIZED,
@@ -4535,15 +4548,29 @@ struct LoginQuery {
 }
 
 /// Starts a sign-in: sends the browser to the identity provider.
-async fn login(State(s): AppState, Query(query): Query<LoginQuery>) -> Response {
+async fn login(
+    State(s): AppState,
+    Query(query): Query<LoginQuery>,
+    headers: HeaderMap,
+) -> Response {
     let Some(provider) = &s.oidc else {
         return error(
             StatusCode::NOT_FOUND,
             "sign-in is not configured on this server",
         );
     };
-    match provider.login_url(&query.return_to).await {
-        Ok(url) => redirect(&url, None),
+    match provider.start(&query.return_to).await {
+        Ok(started) => {
+            let https = s.base_url(&headers).starts_with("https://");
+            let keep = format!(
+                "{}={}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{}",
+                sign_in_cookie(&started.state, https),
+                started.browser,
+                oidc::PENDING_FOR.as_secs(),
+                if https { "; Secure" } else { "" }
+            );
+            redirect(&started.url, &[keep])
+        }
         Err(e) => error(StatusCode::BAD_GATEWAY, &e.to_string()),
     }
 }
@@ -4558,8 +4585,8 @@ struct CallbackQuery {
     error: String,
 }
 
-/// The provider sends the browser back here: checks the sign-in, starts a
-/// session and sets its cookie.
+/// The provider sends the browser back here: checks the sign-in and that
+/// this browser started it, starts a session and sets its cookie.
 async fn callback(
     State(s): AppState,
     Query(query): Query<CallbackQuery>,
@@ -4577,7 +4604,10 @@ async fn callback(
             &format!("the identity provider refused the sign-in: {}", query.error),
         );
     }
-    let signed_in = match provider.callback(&query.code, &query.state).await {
+    let https = s.base_url(&headers).starts_with("https://");
+    let sign_in = sign_in_cookie(&query.state, https);
+    let browser = cookie(&headers, &sign_in).unwrap_or("");
+    let signed_in = match provider.callback(&query.code, &query.state, browser).await {
         Ok(signed_in) => signed_in,
         Err(e @ oidc::Error::UnknownState) => {
             return error(StatusCode::BAD_REQUEST, &e.to_string());
@@ -4592,16 +4622,13 @@ async fn callback(
         Ok(secret) => secret,
         Err(_) => return error(StatusCode::SERVICE_UNAVAILABLE, "session store unavailable"),
     };
-    let secure = if s.base_url(&headers).starts_with("https://") {
-        "; Secure"
-    } else {
-        ""
-    };
-    let cookie = format!(
+    let secure = if https { "; Secure" } else { "" };
+    let session = format!(
         "{SESSION_COOKIE}={secret}; Path=/; HttpOnly; SameSite=Lax; Max-Age={}{secure}",
         auth::SESSION_HOURS * 3600
     );
-    redirect(&signed_in.return_to, Some(cookie))
+    let done = format!("{sign_in}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}");
+    redirect(&signed_in.return_to, &[session, done])
 }
 
 /// Ends the caller's session and clears its cookie.
@@ -4634,14 +4661,14 @@ async fn me(State(s): AppState, headers: HeaderMap) -> Response {
     )
 }
 
-/// A 303 to `location`, optionally setting a cookie.
-fn redirect(location: &str, cookie: Option<String>) -> Response {
+/// A 303 to `location` that sets `cookies`.
+fn redirect(location: &str, cookies: &[String]) -> Response {
     let mut response = StatusCode::SEE_OTHER.into_response();
     if let Ok(value) = HeaderValue::from_str(location) {
         response.headers_mut().insert(header::LOCATION, value);
     }
-    if let Some(value) = cookie.and_then(|c| HeaderValue::from_str(&c).ok()) {
-        response.headers_mut().insert(header::SET_COOKIE, value);
+    for value in cookies.iter().filter_map(|c| HeaderValue::from_str(c).ok()) {
+        response.headers_mut().append(header::SET_COOKIE, value);
     }
     response
 }
