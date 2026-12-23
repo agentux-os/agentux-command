@@ -75,6 +75,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROVISION_SCRIPT="${SCALER_PROVISION_SCRIPT:-${SCRIPT_DIR}/../provision-node.sh}"
 DOCKER_NETWORK="${SCALER_DOCKER_NETWORK:-agentux-nodes}"
 DOCKER_POLICY_FILE="${SCALER_POLICY_FILE:-/var/lib/agentux/nodes/node-policy.yaml}"
+DOCKER_SECCOMP_PROFILE="${SCALER_SECCOMP_PROFILE:-${SCRIPT_DIR}/../seccomp.json}"
+MAX_ACTIVE_RUNS="${SCALER_NODE_MAX_ACTIVE_RUNS:-2}"
+START_TIMEOUT="${SCALER_START_TIMEOUT_SECONDS:-120}"
 
 [[ -n "$COMMAND_URL" ]] || die "SCALER_COMMAND_URL is required"
 COMMAND_URL="${COMMAND_URL%/}"
@@ -95,7 +98,7 @@ case "$DRIVER" in
 esac
 [[ "$DRIVER" == "dry-run" ]] && dry_run=1
 
-for num in "$MIN_NODES" "$MAX_NODES" "$MAX_SCALE_UP_STEP" "$POLL_INTERVAL" "$COOLDOWN_SECONDS" "$SCALE_DOWN_IDLE_SECONDS"; do
+for num in "$MIN_NODES" "$MAX_NODES" "$MAX_SCALE_UP_STEP" "$POLL_INTERVAL" "$COOLDOWN_SECONDS" "$SCALE_DOWN_IDLE_SECONDS" "$MAX_ACTIVE_RUNS" "$START_TIMEOUT"; do
     [[ "$num" =~ ^[0-9]+$ ]] || die "numeric configuration value expected, got: $num"
 done
 ((MAX_NODES >= MIN_NODES)) || die "SCALER_MAX_NODES must be >= SCALER_MIN_NODES"
@@ -103,6 +106,13 @@ done
 
 command -v jq >/dev/null 2>&1 || die "jq is required"
 command -v curl >/dev/null 2>&1 || die "curl is required"
+if [[ "$DRIVER" == "docker" ]] && ((dry_run == 0)); then
+    command -v docker >/dev/null 2>&1 || die "docker is required for the docker driver"
+    [[ -n "$IMAGE_REF" ]] || die "SCALER_NODE_IMAGE is required for docker driver"
+    # Docker would make a directory in the place of a missing file.
+    [[ -f "$DOCKER_POLICY_FILE" ]] || die "node policy file not found: $DOCKER_POLICY_FILE"
+    [[ -r "$DOCKER_SECCOMP_PROFILE" ]] || die "seccomp profile is not readable: $DOCKER_SECCOMP_PROFILE"
+fi
 
 install -d -m 0700 "$STATE_DIR" "$STATE_DIR/idle"
 
@@ -150,6 +160,103 @@ mark_scaled() {
     date +%s > "$last_scale_file"
 }
 
+# Where the node finds its enrollment token: on its own volume.
+DOCKER_TOKEN_PATH=/var/lib/agentux-node/enrollment-token
+
+remove_docker_node() {
+    local container="agentux-node-$1"
+    docker rm -f "$container" >/dev/null 2>&1 || true
+    docker volume rm "$container" >/dev/null 2>&1 || true
+}
+
+# Starts a node and waits until it is connected to Command and can sandbox
+# its agents. One that doesn't get there is removed with its volume.
+# The loop calls this where errexit is off: every step checks for itself.
+start_docker_node() {
+    local name="$1" container="agentux-node-$1" problem
+    if problem="$(run_docker_node "$name")"; then
+        docker exec "$container" rm -f "$DOCKER_TOKEN_PATH" >/dev/null 2>&1 \
+            || log "warning: could not remove the spent enrollment token of $name"
+        log "started docker container $container"
+        return 0
+    fi
+    log "error: node $name did not start: $problem"
+    docker logs --tail 5 "$container" 2>&1 | sed "s/^/    $container: /" >&2 || true
+    remove_docker_node "$name"
+    # It may have enrolled before it failed.
+    api_post "/v1/nodes/${name}/revoke" >/dev/null 2>&1 || true
+    return 1
+}
+
+docker_node_running() {
+    [[ "$(docker inspect -f '{{.State.Running}}' "$1" 2>/dev/null)" == true ]]
+}
+
+# The steps of start_docker_node; what went wrong goes to stdout.
+run_docker_node() {
+    local name="$1" container="agentux-node-$1" payload token
+    payload="$(jq -n --arg org "$ORG_ID" --arg name "$name" \
+        '{organizationId: $org, nodeName: $name, count: 1, tokenVersion: 2, ttlMinutes: 10, requireApproval: false, ephemeral: true}')"
+    token="$(api_post /v1/enrollment-tokens "$payload" | jq -er '(.tokens[0].token // .tokens[0] // .token) | select(type == "string" and length > 0)')" \
+        || { echo "Command issued no enrollment token"; return 1; }
+    # Written by the node's own user: a mounted file would belong to whoever
+    # runs the scaler, and the node couldn't read it.
+    printf '%s\n' "$token" | docker run --rm -i --network none --user 10002:10002 \
+        --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+        -v "${container}:/var/lib/agentux-node" --entrypoint /bin/sh "$IMAGE_REF" \
+        -c 'umask 077 && cat > "$0"' "$DOCKER_TOKEN_PATH" >/dev/null \
+        || { echo "could not write its enrollment token"; return 1; }
+    unset token
+    local -a dargs=(
+        run -d --name "$container"
+        --network "$DOCKER_NETWORK"
+        --user 10002:10002
+        --read-only
+        --cap-drop ALL
+        --security-opt no-new-privileges:true
+        # The agent sandbox inside (ADR 0024): bwrap mounts a /proc of its own,
+        # which the kernel refuses while parts of this one are masked, pasta
+        # needs tun, and Docker's own seccomp profile forbids user namespaces.
+        --device /dev/net/tun
+        --security-opt systempaths=unconfined
+        --security-opt "seccomp=${DOCKER_SECCOMP_PROFILE}"
+        --tmpfs "/tmp:rw,nosuid,nodev"
+        --tmpfs "/var/tmp:rw,nosuid,nodev"
+        --tmpfs "/run:rw,nosuid,nodev"
+        -e "AGENTUX_NODE_ID=${name}"
+        -e "AGENTUX_NODE_KIND=autonomous_container"
+        -e "AGENTUX_NODE_MAX_ACTIVE_RUNS=${MAX_ACTIVE_RUNS}"
+        -e "AGENTUX_COMMAND_URL=${COMMAND_URL}"
+        -e "AGENTUX_NODE_DRAIN_UNTIL_IDLE=1"
+        -e "AGENTUX_NODE_TOKEN_FILE=${DOCKER_TOKEN_PATH}"
+        -v "${container}:/var/lib/agentux-node"
+        -v "${DOCKER_POLICY_FILE}:/etc/agentux/node-policy.yaml:ro,z"
+    )
+    [[ -n "$TRUST_ANCHOR" ]] && dargs+=(-e "AGENTUX_COMMAND_TRUST_ANCHOR=${TRUST_ANCHOR}")
+    if [[ -n "$CA_CERT" ]]; then
+        dargs+=(-v "${CA_CERT}:/run/agentux-ca/ca-bundle.crt:ro" -e "SSL_CERT_FILE=/run/agentux-ca/ca-bundle.crt")
+    fi
+    docker "${dargs[@]}" "$IMAGE_REF" >/dev/null || { echo "docker could not run it"; return 1; }
+    # Before it connects, or it could be given a run it can't do.
+    # shellcheck disable=SC2016
+    if ! docker exec "$container" /bin/sh -c 'test -c /dev/net/tun && exec bwrap --unshare-user \
+        --unshare-pid --ro-bind / / --proc /proc --dev /dev true' >/dev/null; then
+        docker_node_running "$container" || { echo "it stopped"; return 1; }
+        echo "agents can't be sandboxed in it (see Docker in the scaler README)"
+        return 1
+    fi
+    local deadline=$((SECONDS + START_TIMEOUT))
+    until api_get "/v1/organizations/${ORG_ID}/capacity-queue" 2>/dev/null \
+        | jq -e --arg id "$name" 'any(.autonomousNodes[]?; .nodeId == $id)' >/dev/null 2>&1; do
+        docker_node_running "$container" || { echo "it stopped"; return 1; }
+        ((SECONDS < deadline)) || { echo "not connected to Command after ${START_TIMEOUT}s"; return 1; }
+        sleep 2
+    done
+    # Not before: a restart would hide why the first start failed.
+    docker update --restart unless-stopped "$container" >/dev/null \
+        || { echo "docker could not set its restart policy"; return 1; }
+}
+
 scale_up_one() {
     local name="$1"
     if ((dry_run == 1)); then
@@ -169,45 +276,13 @@ scale_up_one() {
             [[ -n "$TRUST_ANCHOR" ]] && args+=(--trust-anchor "$TRUST_ANCHOR")
             [[ -n "$CA_CERT" ]] && args+=(--ca-bundle "$CA_CERT")
             [[ -n "$IMAGE_REF" ]] && args+=(--image "$IMAGE_REF")
-            "$PROVISION_SCRIPT" "${args[@]}"
-            systemctl daemon-reload
-            systemctl start "agentux-node@${name}.service"
+            "$PROVISION_SCRIPT" "${args[@]}" || return 1
+            systemctl daemon-reload || return 1
+            systemctl start "agentux-node@${name}.service" || return 1
             log "started agentux-node@${name}.service"
             ;;
         docker)
-            [[ -n "$IMAGE_REF" ]] || die "SCALER_NODE_IMAGE is required for docker driver"
-            local payload token tok_file
-            payload="$(jq -n --arg org "$ORG_ID" --arg name "$name" \
-                '{organizationId: $org, nodeName: $name, count: 1, tokenVersion: 2, ttlMinutes: 10, requireApproval: false, ephemeral: true}')"
-            token="$(api_post /v1/enrollment-tokens "$payload" | jq -er '(.tokens[0].token // .tokens[0] // .token) | select(type == "string" and length > 0)')"
-            tok_file="$(mktemp "${STATE_DIR}/tok.${name}.XXXXXX")"
-            chmod 0400 "$tok_file"
-            printf '%s\n' "$token" > "$tok_file"
-            unset token
-            local -a dargs=(
-                run -d --name "agentux-node-${name}"
-                --network "$DOCKER_NETWORK"
-                --user 10002:10002
-                --read-only
-                --cap-drop ALL
-                --security-opt no-new-privileges:true
-                --tmpfs "/tmp:rw,nosuid,nodev"
-                --tmpfs "/var/tmp:rw,nosuid,nodev"
-                --tmpfs "/run:rw,nosuid,nodev"
-                -e "AGENTUX_NODE_ID=${name}"
-                -e "AGENTUX_COMMAND_URL=${COMMAND_URL}"
-                -e "AGENTUX_NODE_DRAIN_UNTIL_IDLE=1"
-                -e "AGENTUX_NODE_TOKEN_FILE=/run/secrets/agentux-node-enrollment-token"
-                -v "${tok_file}:/run/secrets/agentux-node-enrollment-token:ro"
-                -v "${DOCKER_POLICY_FILE}:/etc/agentux/node-policy.yaml:ro"
-            )
-            [[ -n "$TRUST_ANCHOR" ]] && dargs+=(-e "AGENTUX_COMMAND_TRUST_ANCHOR=${TRUST_ANCHOR}")
-            if [[ -n "$CA_CERT" ]]; then
-                dargs+=(-v "${CA_CERT}:/run/agentux-ca/ca-bundle.crt:ro" -e "SSL_CERT_FILE=/run/agentux-ca/ca-bundle.crt")
-            fi
-            docker "${dargs[@]}" "$IMAGE_REF" >/dev/null
-            rm -f "$tok_file"
-            log "started docker container agentux-node-${name}"
+            start_docker_node "$name"
             ;;
     esac
 }
@@ -224,7 +299,7 @@ scale_down_one() {
             ;;
         docker)
             docker stop -t 120 "agentux-node-${name}" >/dev/null 2>&1 || true
-            docker rm -f "agentux-node-${name}" >/dev/null 2>&1 || true
+            remove_docker_node "$name"
             ;;
     esac
     api_post "/v1/nodes/${name}/revoke" >/dev/null || log "warning: revoke failed for $name"
@@ -256,15 +331,19 @@ reconcile() {
         local step=$need
         ((step > room)) && step=$room
         ((step > MAX_SCALE_UP_STEP)) && step=$MAX_SCALE_UP_STEP
-        local i name
+        local i name failed=0
         for ((i = 1; i <= step; i++)); do
             name="${PREFIX}-$(date +%s)-${i}"
-            scale_up_one "$name"
+            # What stops one node would stop the next: wait for the cooldown.
+            if ! scale_up_one "$name"; then
+                failed=1
+                break
+            fi
         done
         if ((dry_run == 0)); then
             mark_scaled
         fi
-        return 0
+        return "$failed"
     fi
 
     # Scale down idle ephemeral nodes when no autonomous work is waiting.

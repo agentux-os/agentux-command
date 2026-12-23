@@ -12,7 +12,23 @@ Elastic autoscaling controller for ephemeral autonomous `agentux-node` workers, 
 ## Drivers
 
 - `podman-quadlet` (default): provisions and manages `agentux-node@<name>.service` units.
-- `docker`: launches read-only, cap-dropped `uid 10002` containers on `SCALER_DOCKER_NETWORK`.
+- `docker`: launches read-only, cap-dropped `uid 10002` containers on `SCALER_DOCKER_NETWORK`; see [Docker](#docker).
 - `dry-run`: logs planned scale-up/scale-down actions without touching containers or tokens.
+
+## Docker
+
+A node counts as started once it is connected to Command and can sandbox its agents. One that isn't within `SCALER_START_TIMEOUT_SECONDS` (120) is removed and revoked, its last log lines go to the scaler's log, and the next try waits for the cooldown.
+
+**Each node has a volume of its own, removed with the node.** Work that was not pushed goes with it.
+
+The agent sandbox (ADR 0024) needs three things Docker doesn't give by default:
+
+- `/dev/net/tun`, for the sandbox's network.
+- `systempaths=unconfined`: `/proc` and `/sys/firmware` without Docker's masks. The node still runs as `uid 10002` with no capabilities, so file permissions apply, but it can read more about the host than other containers.
+- [`seccomp.json`](../seccomp.json): Docker's profile ([moby/profiles](https://github.com/moby/profiles) `9ee3204`, Apache-2.0) and one more rule, which allows the system calls that make user namespaces. Copy it next to the scaler and set `SCALER_SECCOMP_PROFILE`, unless you run the scaler from this directory. Never use `seccomp=unconfined`.
+
+Where AppArmor is on (Ubuntu, Debian), Docker's `docker-default` profile also denies mounts, which the sandbox makes. The scaler then removes the node and says agents can't be sandboxed. Prefer Podman there; no AppArmor profile is provided.
+
+`SCALER_POLICY_FILE` and `SCALER_CA_CERT` must be readable by `uid 10002`.
 
 For Kubernetes/KEDA clusters, scrape `command_mission_runs_waiting{reason="capacity"}` (with a dedicated 32+ byte `AGENTUX_COMMAND_METRICS_TOKEN` over TLS) or poll `GET /v1/organizations/<org>/capacity-queue` from an external KEDA scaler.
