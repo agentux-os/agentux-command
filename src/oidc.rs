@@ -25,7 +25,7 @@ use crate::auth::{CAPABILITIES, Principal};
 use crate::random_hex;
 
 /// How long a sign-in may take between leaving and coming back.
-const PENDING_FOR: Duration = Duration::from_secs(600);
+pub const PENDING_FOR: Duration = Duration::from_secs(600);
 /// How long the provider's keys are reused before they are fetched again.
 const JWKS_FOR: Duration = Duration::from_secs(3600);
 
@@ -35,7 +35,8 @@ pub enum Error {
     Config(String),
     /// The provider could not be reached or answered something unusable.
     Provider(String),
-    /// The callback is not one this server started, or came back too late.
+    /// The callback is not one this browser started here, or came back too
+    /// late.
     UnknownState,
     /// The ID token did not check out.
     InvalidToken(String),
@@ -48,9 +49,9 @@ impl std::fmt::Display for Error {
         match self {
             Error::Config(m) => write!(f, "sign-in configuration: {m}"),
             Error::Provider(m) => write!(f, "identity provider: {m}"),
-            Error::UnknownState => {
-                f.write_str("this sign-in was not started here, or took too long; start again")
-            }
+            Error::UnknownState => f.write_str(
+                "this sign-in was not started in this browser, or took too long; start again",
+            ),
             Error::InvalidToken(m) => write!(f, "the identity provider's token was refused: {m}"),
             Error::NoAccess(who) => write!(
                 f,
@@ -127,7 +128,19 @@ struct Discovery {
     jwks_uri: String,
 }
 
+/// A sign-in about to leave for the provider.
+#[derive(Debug, Clone)]
+pub struct Started {
+    /// Where to send the browser.
+    pub url: String,
+    pub state: String,
+    /// What the browser must keep, and bring back with `state`: without it,
+    /// someone could finish their own sign-in in another person's browser.
+    pub browser: String,
+}
+
 struct Pending {
+    browser: String,
     nonce: String,
     verifier: String,
     return_to: String,
@@ -252,10 +265,11 @@ impl Oidc {
         Ok(set)
     }
 
-    /// Where to send the browser to sign in; it comes back to `return_to`.
-    pub async fn login_url(&self, return_to: &str) -> Result<String, Error> {
+    /// Starts a sign-in; the browser comes back to `return_to`.
+    pub async fn start(&self, return_to: &str) -> Result<Started, Error> {
         let discovery = self.discovery().await?;
         let state = random_hex(16);
+        let browser = random_hex(32);
         let nonce = random_hex(16);
         let verifier = format!("{}{}", random_hex(24), random_hex(24));
         let mut url = url::Url::parse(&discovery.authorization_endpoint)
@@ -272,26 +286,41 @@ impl Oidc {
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         pending.retain(|_, p| p.started.elapsed() < PENDING_FOR);
         pending.insert(
-            state,
+            state.clone(),
             Pending {
+                browser: browser.clone(),
                 nonce,
                 verifier,
                 return_to: local_path(return_to),
                 started: Instant::now(),
             },
         );
-        Ok(url.to_string())
+        Ok(Started {
+            url: url.to_string(),
+            state,
+            browser,
+        })
     }
 
-    /// Finishes a sign-in the provider sent back with `code` and `state`.
-    pub async fn callback(&self, code: &str, state: &str) -> Result<SignedIn, Error> {
-        let pending = self
-            .pending
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(state)
-            .filter(|p| p.started.elapsed() < PENDING_FOR)
-            .ok_or(Error::UnknownState)?;
+    /// Finishes a sign-in the provider sent back with `code` and `state`, in
+    /// the browser holding `browser` ([`Started::browser`]). Another browser
+    /// is refused, and doesn't use the sign-in up.
+    pub async fn callback(
+        &self,
+        code: &str,
+        state: &str,
+        browser: &str,
+    ) -> Result<SignedIn, Error> {
+        let pending = {
+            let mut all = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            match all.get(state) {
+                Some(p) if p.browser == browser && p.started.elapsed() < PENDING_FOR => {
+                    all.remove(state)
+                }
+                _ => None,
+            }
+        }
+        .ok_or(Error::UnknownState)?;
         let discovery = self.discovery().await?;
         let answer: TokenAnswer = self
             .http

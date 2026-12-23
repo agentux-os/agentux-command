@@ -68,7 +68,7 @@ podman compose -f deploy/nodes/compose.yaml up -d
 podman compose -f deploy/nodes/compose.yaml --profile autonomous-nodes up -d
 ```
 
-With Docker, also uncomment `seccomp=./seccomp.json` in the node service: its own profile forbids the agent sandbox. See [Docker](scaler/README.md#docker) for this and for AppArmor.
+With Docker Engine, replace `unmask=/proc/*` in the node service with the two lines below it. See [Docker Engine](scaler/README.md#docker-engine) for what they allow, and for AppArmor.
 
 Do **not** use `--scale agentux-node=N` with a shared token or volume — enrollment tokens are single-use and each worker requires its own persistent `/var/lib/agentux-node` volume.
 

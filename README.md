@@ -140,7 +140,10 @@ brokers it), `GET /v1/auth/login?returnTo=/console/` sends the browser to the
 provider (authorization code with PKCE S256 and a nonce), and
 `/v1/auth/callback` accepts the ID token only when its signature checks
 against the provider's published keys and its issuer, audience, expiry and
-nonce are right. The token's groups map to capabilities per organization
+nonce are right. A sign-in can only be finished in the browser that started
+it: login sets a short-lived cookie that the callback requires, so people must
+open Command at `AGENTUX_COMMAND_PUBLIC_URL`, the callback's address. The
+token's groups map to capabilities per organization
 through a role map; a person whose groups map to nothing is not signed in
 (403). The session is an `HttpOnly`, `SameSite=Lax` cookie (`Secure` over
 HTTPS) lasting 8 hours, stored hashed in PostgreSQL; group changes at the

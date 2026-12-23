@@ -71,7 +71,7 @@ services:
       - nats-data:/data
 
   command:
-    image: ghcr.io/agentux-os/agentux-command:0.4.4
+    image: ghcr.io/agentux-os/agentux-command:0.4.5
     depends_on:
       postgres:
         condition: service_healthy
@@ -126,17 +126,17 @@ services:
     user: "10002:10002"
     read_only: true
     cap_drop: ["ALL"]
-    security_opt:
-      - no-new-privileges:true
-      # The agent sandbox inside (ADR 0024): bwrap mounts a /proc of its own,
-      # which the kernel refuses while parts of this one are masked, and pasta
-      # needs tun.
-      - systempaths=unconfined
-      # Docker only: its own profile forbids the sandbox's user namespaces.
-      # Podman's allows them.
-      #- seccomp=./seccomp.json
     devices:
-      - /dev/net/tun
+      - "/dev/net/tun"
+    security_opt:
+      - "no-new-privileges:true"
+      # Required for nested bwrap --proc /proc in rootless Podman (ADR 0024).
+      # Docker Engine has no `unmask` option and its default seccomp profile
+      # blocks user namespaces: there, replace this line with the two below.
+      # They are broader, so Podman Compose is recommended.
+      - "unmask=/proc/*"
+      #- "systempaths=unconfined"
+      #- "seccomp=./seccomp.json"
     tmpfs:
       - /tmp:rw,nosuid,nodev
       - /var/tmp:rw,nosuid,nodev
