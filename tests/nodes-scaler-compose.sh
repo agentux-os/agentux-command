@@ -41,7 +41,7 @@ set -eu
 echo "$*" >> "$MOCK_LOG"
 case "${1:-}" in
     --version)
-        echo "podman version 5.0.0"
+        echo "${MOCK_VERSION:-podman version 5.0.0}"
         ;;
     secret)
         if [ "${2:-}" = "create" ]; then
@@ -51,6 +51,7 @@ case "${1:-}" in
         fi
         ;;
     run)
+        case " $* " in *" --rm "*) cat > "$MOCK_STATE/volume-token"; exit 0 ;; esac
         name=""
         prev=""
         for arg in "$@"; do
@@ -72,6 +73,9 @@ case "${1:-}" in
         name=""
         for arg in "$@"; do name="$arg"; done
         cat "$MOCK_STATE/running-$name" 2>/dev/null || echo "false"
+        ;;
+    exec)
+        case "$*" in *bwrap*) [ "${MOCK_CRASH:-0}${MOCK_NO_SANDBOX:-0}" = 00 ] ;; esac
         ;;
     logs)
         echo "mock container crashed on boot"
@@ -122,11 +126,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         if self.path == "/v1/organizations/acme/capacity-queue":
-            if mode["action"] == "scale_up":
+            if mode["action"] != "scale_down":
                 nodes = []
                 if os.path.exists(online_file):
                     nid = open(online_file).read().strip()
-                    nodes.append({"nodeId": nid, "status": "online", "activeRuns": 0, "maxActiveRuns": 2, "ephemeral": True})
+                    nodes.append({"nodeId": nid, "status": "ready", "activeRuns": 0, "maxActiveRuns": 2, "ephemeral": True})
                 self._send(200, {
                     "waitingCapacityRuns": 1,
                     "byRequirement": [{"nodeKind": "autonomous_container", "waitingRuns": 1}],
@@ -138,7 +142,7 @@ class Handler(BaseHTTPRequestHandler):
                     "waitingCapacityRuns": 0,
                     "byRequirement": [],
                     "nodes": {"autonomousContainer": {"online": 1}},
-                    "autonomousNodes": [{"nodeId": "auto-1-1", "status": "online", "activeRuns": 0, "maxActiveRuns": 2, "ephemeral": True}],
+                    "autonomousNodes": [{"nodeId": "auto-1-1", "status": "ready", "activeRuns": 0, "maxActiveRuns": 2, "ephemeral": True}],
                 })
             return
         self._send(404, {"error": "not found"})
@@ -148,7 +152,10 @@ class Handler(BaseHTTPRequestHandler):
         if length:
             self.rfile.read(length)
         if self.path == "/v1/enrollment-tokens":
-            self._send(200, {"tokens": ["auxe2_test_secret"]})
+            if mode["action"] == "no_token":
+                self._send(403, {"error": "forbidden"})
+                return
+            self._send(200, {"tokens": [{"token": "auxe2_test_secret"}]})
             return
         if self.path.startswith("/v1/nodes/") and self.path.endswith("/revoke"):
             revoked.append(self.path.split("/")[3])
@@ -210,7 +217,48 @@ try:
     assert "secret rm agentux-node-auto-" in log, log
     assert "exited before coming online" in res.stderr, res.stderr
 
-    # 3. Scale-down removes container, volume, secret, and revokes node.
+    # 3. Docker Engine: the token goes to the node's volume through stdin, and
+    # the node can restart without it.
+    engine = {**base_env, "MOCK_VERSION": "Docker version 29.1.0"}
+    seccomp = os.path.join(os.path.dirname(scaler), "../seccomp.json")
+
+    def scale(env):
+        open(f"{work}/docker.log", "w").close()
+        if os.path.exists(online_file):
+            os.remove(online_file)
+        res = subprocess.run([scaler, "--once"], env=env, capture_output=True, text=True)
+        return res, open(f"{work}/docker.log").read()
+
+    res, log = scale(engine)
+    assert res.returncode == 0, f"scale-up failed: {res.stderr}"
+    assert open(f"{state_dir}/volume-token").read().strip() == "auxe2_test_secret"
+    assert "auxe2_" not in log + res.stderr, "the token is on a command line or in the log"
+    run = next(line for line in log.splitlines() if line.startswith("run -d "))
+    for want in ["--security-opt systempaths=unconfined", "--security-opt seccomp=" + seccomp, "--cap-drop ALL",
+                 "--security-opt no-new-privileges:true", "--device /dev/net/tun", "AGENTUX_NODE_MAX_ACTIVE_RUNS=2",
+                 "AGENTUX_NODE_TOKEN_FILE=/var/lib/agentux-node/enrollment-token"]:
+        assert want in run, f"missing {want!r} in {run}"
+    assert "rm -f /var/lib/agentux-node/enrollment-token" in log, "the spent token stays"
+    assert "update --restart unless-stopped agentux-node-auto-" in log, log
+
+    # 4. A node that can't sandbox its agents doesn't count as started.
+    for env in (engine, base_env):
+        res, log = scale({**env, "MOCK_NO_SANDBOX": "1"})
+        assert res.returncode != 0 and "can't be sandboxed" in res.stderr, res.stderr
+        assert "volume rm -f agentux-node-auto-" in log, log
+
+    # 5. Without a token no container is made.
+    mode["action"] = "no_token"
+    res, log = scale(engine)
+    assert res.returncode != 0 and "issued no enrollment token" in res.stderr, res.stderr
+    assert "run " not in log, log
+
+    # The profile is Docker's own and one more rule.
+    profile = json.load(open(seccomp))
+    assert profile["defaultAction"] == "SCMP_ACT_ERRNO"
+    assert profile["syscalls"][-1]["names"] == ["clone", "mount", "pivot_root", "setns", "umount2", "unshare"]
+
+    # 6. Scale-down removes container, volume, secret, and revokes node.
     mode["action"] = "scale_down"
     os.makedirs(f"{work}/scaler-state/idle", exist_ok=True)
     with open(f"{work}/scaler-state/idle/auto-1-1", "w") as f:

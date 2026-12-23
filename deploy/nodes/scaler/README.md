@@ -12,7 +12,22 @@ Elastic autoscaling controller for ephemeral autonomous `agentux-node` workers, 
 ## Drivers
 
 - `podman-quadlet` (default): provisions and manages `agentux-node@<name>.service` units.
-- `docker`: launches read-only, cap-dropped `uid 10002` containers on `SCALER_DOCKER_NETWORK` with a per-node volume (`agentux-node-<name>:/var/lib/agentux-node`), `/dev/net/tun`, and sandbox procfs access (`unmask=/proc/*` + `docker secret` `0400` owned by `10002` on Podman-backed shims; `systempaths=unconfined` + `chown 10002:10002` `0400` token file on Docker Engine, with optional `SCALER_DOCKER_SECCOMP_PROFILE`). Waits up to `SCALER_START_TIMEOUT_SECONDS` (default `30`) for the node to report `status == "online"` in `capacity-queue` before deleting the spent enrollment token and counting the start as succeeded; cleans up failed containers, volumes, and secrets on error or scale-down.
+- `docker`: launches read-only, cap-dropped `uid 10002` containers on `SCALER_DOCKER_NETWORK`, on Docker Engine or a Podman-backed `docker`, each with a volume of its own (`agentux-node-<name>:/var/lib/agentux-node`) and `/dev/net/tun`. A node counts as started once it can sandbox its agents and is connected (listed in `capacity-queue`), within `SCALER_START_TIMEOUT_SECONDS` (default `30`); otherwise it is revoked and removed with its volume and secret. Each takes up to `SCALER_NODE_MAX_ACTIVE_RUNS` runs at once (default `2`). Podman gets `unmask=/proc/*` and the enrollment token as a secret; for Docker, see [below](#docker-engine).
 - `dry-run`: logs planned scale-up/scale-down actions without touching containers or tokens.
+
+## Docker Engine
+
+The scaler needs access to Docker, but not root. It writes the enrollment token to the node's volume as the node's own user and deletes it once the node is online. Nodes come back after a crash or a reboot. **Work that was not pushed is lost when a node is removed**, because its volume goes with it.
+
+The agent sandbox (ADR 0024) needs two permissions Docker doesn't give by default:
+
+- `systempaths=unconfined`: `/proc` and `/sys/firmware` without Docker's masks. The node still runs as `uid 10002` with no capabilities, so file permissions apply, but it can read more about the host than other containers.
+- [`seccomp.json`](../seccomp.json): Docker's profile ([moby/profiles](https://github.com/moby/profiles) `9ee3204`, Apache-2.0) and one more rule, which allows the system calls that make user namespaces. It is used by default; a scaler installed elsewhere needs a copy and `SCALER_DOCKER_SECCOMP_PROFILE`. Never use `seccomp=unconfined`.
+
+Where AppArmor is on (Ubuntu, Debian), Docker's `docker-default` profile also denies mounts, which the sandbox makes. The scaler then removes the node and says agents can't be sandboxed. Prefer Podman there; no AppArmor profile is provided.
+
+`SCALER_POLICY_FILE` and `SCALER_CA_CERT` must be readable by `uid 10002`.
+
+## Kubernetes
 
 For Kubernetes/KEDA clusters, scrape `command_mission_runs_waiting{reason="capacity"}` (with a dedicated 32+ byte `AGENTUX_COMMAND_METRICS_TOKEN` over TLS) or poll `GET /v1/organizations/<org>/capacity-queue` from an external KEDA scaler.
