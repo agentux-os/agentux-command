@@ -71,7 +71,7 @@ services:
       - nats-data:/data
 
   command:
-    image: ghcr.io/agentux-os/agentux-command:0.4.3
+    image: ghcr.io/agentux-os/agentux-command:0.4.4
     depends_on:
       postgres:
         condition: service_healthy
