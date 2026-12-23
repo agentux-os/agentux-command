@@ -54,6 +54,7 @@ const SUPPORTED_NODE_CAPABILITIES: &[&str] = &[
     SNAPSHOT_CHECKPOINT_CAPABILITY,
     ARTIFACT_LIFECYCLE_CAPABILITY,
     crate::catalogs::CAPABILITY,
+    auxp::intake::CAPABILITY,
 ];
 /// Protocol ADR 0020: accepted only with execution activity, event replay
 /// and snapshot checkpoints.
@@ -191,6 +192,79 @@ struct Inner {
     notify_sender: Option<Arc<dyn crate::notify::channels::Sender>>,
     /// Sliding-window rate limiter protecting unauthenticated `POST /v1/enroll`.
     enroll_rate_limit: Arc<EnrollRateLimiter>,
+    /// Sliding-window rate limiter for `POST /v1/organizations/{org}/intake/draft`.
+    intake_rate_limit: Arc<IntakeRateLimiter>,
+}
+
+const INTAKE_DRAFT_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const INTAKE_DRAFT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+const INTAKE_DRAFT_MAX_BUCKETS: usize = 4096;
+
+struct IntakeRateLimiter {
+    per_operator: usize,
+    per_organization: usize,
+    state: std::sync::Mutex<IntakeRateState>,
+}
+
+#[derive(Default)]
+struct IntakeRateState {
+    by_org: HashMap<String, std::collections::VecDeque<std::time::Instant>>,
+    by_operator: HashMap<(String, String), std::collections::VecDeque<std::time::Instant>>,
+}
+
+impl IntakeRateLimiter {
+    fn new(per_operator: usize, per_organization: usize) -> Self {
+        Self {
+            per_operator,
+            per_organization,
+            state: std::sync::Mutex::new(IntakeRateState::default()),
+        }
+    }
+
+    fn allow(&self, org: &str, operator: &str, now: std::time::Instant) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cutoff = now.checked_sub(INTAKE_DRAFT_WINDOW);
+        let prune = |q: &mut std::collections::VecDeque<std::time::Instant>| {
+            if let Some(c) = cutoff {
+                while q.front().is_some_and(|&t| t <= c) {
+                    q.pop_front();
+                }
+            }
+        };
+        if state.by_operator.len() >= INTAKE_DRAFT_MAX_BUCKETS {
+            state.by_operator.retain(|_, q| {
+                prune(q);
+                !q.is_empty()
+            });
+        }
+        if state.by_org.len() >= INTAKE_DRAFT_MAX_BUCKETS {
+            state.by_org.retain(|_, q| {
+                prune(q);
+                !q.is_empty()
+            });
+        }
+        let op_key = (org.to_string(), operator.to_string());
+        let org_len = {
+            let q = state.by_org.entry(org.to_string()).or_default();
+            prune(q);
+            q.len()
+        };
+        let op_len = {
+            let q = state.by_operator.entry(op_key.clone()).or_default();
+            prune(q);
+            q.len()
+        };
+        if op_len >= self.per_operator || org_len >= self.per_organization {
+            return false;
+        }
+        state
+            .by_org
+            .entry(org.to_string())
+            .or_default()
+            .push_back(now);
+        state.by_operator.entry(op_key).or_default().push_back(now);
+        true
+    }
 }
 
 const ENROLL_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
@@ -362,6 +436,7 @@ impl Handler {
                 event_retention_enabled: false,
                 notify_sender: None,
                 enroll_rate_limit: Arc::new(EnrollRateLimiter::from_env()),
+                intake_rate_limit: Arc::new(IntakeRateLimiter::new(10, 30)),
             },
         }
     }
@@ -586,6 +661,13 @@ impl Handler {
         self
     }
 
+    /// Sets per-operator and per-organization per-minute limits for intake drafting.
+    pub fn with_intake_rate_limits(mut self, per_operator: usize, per_organization: usize) -> Self {
+        self.inner.intake_rate_limit =
+            Arc::new(IntakeRateLimiter::new(per_operator, per_organization));
+        self
+    }
+
     /// Requires each listed node's protocol messages to carry its token
     /// (`Authorization: Bearer <token>`).
     pub fn with_node_tokens(mut self, tokens: HashMap<String, String>) -> Self {
@@ -757,6 +839,7 @@ impl Handler {
                 "/v1/organizations/{org}/runs",
                 get(list_runs).post(start_run),
             )
+            .route("/v1/organizations/{org}/intake/draft", post(draft_intake))
             .route("/v1/organizations/{org}/runs/{run}", get(get_run))
             .route(
                 "/v1/organizations/{org}/runs/{run}/sonar-report",
@@ -3486,6 +3569,12 @@ async fn command(
             "artifact content is downloaded from /v1/organizations/{org}/nodes/{node}/artifacts/{artifact}/{sha256}",
         );
     }
+    if request.method == auxp::intake::METHOD {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "intake drafting runs through POST /v1/organizations/{org}/intake/draft so only designated nodes receive goal text",
+        );
+    }
     let mut params = request.params.unwrap_or_default();
     if params.contains_key("apiKey") || params.contains_key("providerToken") {
         return error(
@@ -5515,6 +5604,367 @@ async fn start_run(
             serde_json::to_value(run).unwrap_or_default(),
         ),
         Err(e) => mission_error(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct IntakeDraftRequest {
+    goal: String,
+}
+
+/// Asks an online designated node to draft a guided mission intake proposal
+/// (agentux ADR 0028, option 1). Goal text is never persisted or audited.
+async fn draft_intake(
+    State(s): AppState,
+    Path(org): Path<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    let operator = match operator_in(&s, &headers, &org, auth::NODE_COMMAND).await {
+        Ok(p) => p,
+        Err(denied) => return *denied,
+    };
+    let Some(request) = parse::<IntakeDraftRequest>(&body, 64 * 1024) else {
+        return error(StatusCode::BAD_REQUEST, "invalid JSON");
+    };
+    let goal = request.goal.trim();
+    if goal.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "goal is required");
+    }
+    if request.goal.chars().count() > auxp::intake::MAX_GOAL_CHARS {
+        return error(
+            StatusCode::BAD_REQUEST,
+            &format!(
+                "goal must be at most {} characters",
+                auxp::intake::MAX_GOAL_CHARS
+            ),
+        );
+    }
+    if !s
+        .intake_rate_limit
+        .allow(&org, &operator.subject, std::time::Instant::now())
+    {
+        s.audit(
+            &org,
+            "intake.draft",
+            &operator,
+            json!({"outcome": "rate_limited"}),
+        )
+        .await;
+        return error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many intake drafting requests; wait a moment and try again",
+        );
+    }
+    let list = match s.definitions.list(&org).await {
+        Ok(list) => list,
+        Err(e) => return definition_error(e),
+    };
+    let Some(version) = list
+        .into_iter()
+        .filter(|d| d.status == "published")
+        .map(|d| d.definition_version)
+        .max()
+    else {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "no published definition for this organization",
+        );
+    };
+    let published = match s.definitions.get(&org, version).await {
+        Ok(def) => def,
+        Err(e) => return definition_error(e),
+    };
+    let doc = &published.document;
+    let areas: HashMap<&str, &str> = doc["areas"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|a| {
+                    let id = a["id"].as_str()?;
+                    let name = a["name"].as_str().unwrap_or(id);
+                    Some((id, name))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let startable: std::collections::HashSet<&str> = doc["workflows"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter(|w| w["steps"].as_array().is_some_and(|steps| !steps.is_empty()))
+                .filter_map(|w| w["mission_id"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    let missions: Vec<auxp::intake::DraftMission> = doc["missions"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|m| {
+                    let id = m["id"].as_str()?.to_string();
+                    if !startable.contains(id.as_str()) {
+                        return None;
+                    }
+                    let name = m["name"].as_str().unwrap_or(&id).to_string();
+                    let area = m["area_id"]
+                        .as_str()
+                        .map(|aid| areas.get(aid).copied().unwrap_or(aid).to_string());
+                    let success_criteria = m["success_criteria"]
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let required_harnesses = m["node_requirements"]["harnesses"]
+                        .as_array()
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(Value::as_str)
+                                .map(str::to_string)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    Some(auxp::intake::DraftMission {
+                        id,
+                        name,
+                        area,
+                        success_criteria,
+                        required_harnesses,
+                    })
+                })
+                .take(auxp::intake::MAX_MISSIONS)
+                .collect()
+        })
+        .unwrap_or_default();
+    if missions.is_empty() {
+        return error(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "this organization has no startable missions",
+        );
+    }
+    let designated = definitions::intake_drafting_nodes(doc);
+    if designated.is_empty() {
+        s.audit(
+            &org,
+            "intake.draft",
+            &operator,
+            json!({"outcome": "unavailable", "reason": "no_designated_nodes"}),
+        )
+        .await;
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No node is designated for mission intake drafting in this organization's definition.",
+        );
+    }
+    let all_nodes = s.registry.list();
+    let online_nodes: Vec<String> = {
+        let mut ids: Vec<String> = all_nodes
+            .iter()
+            .filter(|n| {
+                n.organization_id == org
+                    && n.presence == "online"
+                    && s.hub.connected(&n.id)
+                    && n.status != "draining"
+                    && n.status != "error"
+            })
+            .map(|n| n.id.clone())
+            .collect();
+        ids.sort();
+        ids.truncate(auxp::intake::MAX_NODES);
+        ids
+    };
+    let selected = all_nodes
+        .iter()
+        .filter(|n| {
+            n.organization_id == org
+                && n.presence == "online"
+                && s.hub.connected(&n.id)
+                && n.status != "draining"
+                && n.status != "error"
+                && designated.iter().any(|d| d == &n.id)
+                && n.accepted_capabilities
+                    .iter()
+                    .any(|c| c == auxp::intake::CAPABILITY)
+        })
+        .min_by(|a, b| a.active_runs().cmp(&b.active_runs()).then(a.id.cmp(&b.id)))
+        .map(|n| n.id.clone());
+    let Some(node_id) = selected else {
+        s.audit(
+            &org,
+            "intake.draft",
+            &operator,
+            json!({"outcome": "unavailable", "reason": "no_designated_node_online"}),
+        )
+        .await;
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "No designated intake drafting node is online right now.",
+        );
+    };
+    let repositories: Vec<String> = definitions::intake_repositories(doc)
+        .into_iter()
+        .take(auxp::intake::MAX_REPOSITORIES)
+        .collect();
+    let command_id = format!("cmd-{}", random_hex(12));
+    let mut params = Map::new();
+    for (key, value) in [
+        ("protocolVersion", "v1".to_string()),
+        ("organizationId", org.clone()),
+        ("nodeId", node_id.clone()),
+        ("messageId", command_id.clone()),
+        ("commandId", command_id.clone()),
+        (
+            "occurredAt",
+            Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        ),
+        ("commandInstanceId", s.instance.clone()),
+    ] {
+        params.insert(key.into(), Value::String(value));
+    }
+    params.insert("goal".into(), Value::String(request.goal));
+    params.insert(
+        "missions".into(),
+        serde_json::to_value(&missions).unwrap_or_else(|_| json!([])),
+    );
+    if !repositories.is_empty() {
+        params.insert(
+            "repositories".into(),
+            serde_json::to_value(&repositories).unwrap_or_else(|_| json!([])),
+        );
+    }
+    if !online_nodes.is_empty() {
+        params.insert(
+            "nodes".into(),
+            serde_json::to_value(&online_nodes).unwrap_or_else(|_| json!([])),
+        );
+    }
+    let answer = tokio::time::timeout(
+        INTAKE_DRAFT_TIMEOUT,
+        s.command_uncached(&node_id, auxp::intake::METHOD, params),
+    )
+    .await;
+    let response = match answer {
+        Err(_) => {
+            s.audit(
+                &org,
+                "intake.draft",
+                &operator,
+                json!({"nodeId": node_id, "outcome": "timeout"}),
+            )
+            .await;
+            return error(
+                StatusCode::GATEWAY_TIMEOUT,
+                "The designated drafting node did not answer in time.",
+            );
+        }
+        Ok(Err(e)) => {
+            s.audit(
+                &org,
+                "intake.draft",
+                &operator,
+                json!({"nodeId": node_id, "outcome": "refused"}),
+            )
+            .await;
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                &format!("Could not reach the designated drafting node: {e}"),
+            );
+        }
+        Ok(Ok(response)) => response,
+    };
+    if let Some(err) = response.error {
+        s.audit(
+            &org,
+            "intake.draft",
+            &operator,
+            json!({"nodeId": node_id, "outcome": "refused"}),
+        )
+        .await;
+        return error(
+            StatusCode::BAD_GATEWAY,
+            &format!("Drafting node refused: {}", err.message),
+        );
+    }
+    let result: auxp::intake::DraftResult =
+        match serde_json::from_value(response.result.unwrap_or(Value::Null)) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                s.audit(
+                    &org,
+                    "intake.draft",
+                    &operator,
+                    json!({"nodeId": node_id, "outcome": "invalid_response"}),
+                )
+                .await;
+                return error(
+                    StatusCode::BAD_GATEWAY,
+                    &format!("Invalid drafting response from node: {e}"),
+                );
+            }
+        };
+    let allowed_ids: Vec<&str> = missions.iter().map(|m| m.id.as_str()).collect();
+    if let Err(reason) = auxp::intake::validate_result(&result, &allowed_ids) {
+        s.audit(
+            &org,
+            "intake.draft",
+            &operator,
+            json!({"nodeId": node_id, "outcome": "invalid_response"}),
+        )
+        .await;
+        return error(
+            StatusCode::BAD_GATEWAY,
+            &format!("Invalid drafting response from node: {reason}"),
+        );
+    }
+    match result.status.as_str() {
+        auxp::intake::STATUS_DRAFTED => {
+            let mission_id = result
+                .draft
+                .as_ref()
+                .map(|d| d.mission_id.clone())
+                .unwrap_or_default();
+            s.audit(
+                &org,
+                "intake.draft",
+                &operator,
+                json!({"nodeId": node_id, "outcome": "drafted", "missionId": mission_id}),
+            )
+            .await;
+            reply(
+                StatusCode::OK,
+                json!({
+                    "nodeId": node_id,
+                    "status": result.status,
+                    "draft": result.draft,
+                    "harness": result.harness,
+                }),
+            )
+        }
+        _ => {
+            s.audit(
+                &org,
+                "intake.draft",
+                &operator,
+                json!({"nodeId": node_id, "outcome": "no_mission_fits"}),
+            )
+            .await;
+            reply(
+                StatusCode::OK,
+                json!({
+                    "nodeId": node_id,
+                    "status": result.status,
+                    "reason": result.reason,
+                    "harness": result.harness,
+                }),
+            )
+        }
     }
 }
 

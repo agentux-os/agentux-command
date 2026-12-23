@@ -81,7 +81,7 @@ dependencies = [
  "agentux-store",
  "agentuxd",
  "async-trait",
- "auxp 0.1.0 (git+https://github.com/agentux-os/agentux-protocol?rev=eaa2e02ca7a98c421ec478fbaece24a803556a81)",
+ "auxp 0.1.0 (git+https://github.com/agentux-os/agentux-protocol?rev=e42e347168c2c2bf8e0bf6771f3c21c6e5691583)",
  "aws-lc-rs",
  "axum",
  "base64 0.22.1",
@@ -384,7 +384,7 @@ checksum = "f2032f911046de80f0a198e0901378627c33f59ea0ac00e363d481118bd70a53"
 [[package]]
 name = "auxp"
 version = "0.1.0"
-source = "git+https://github.com/agentux-os/agentux-protocol?rev=eaa2e02ca7a98c421ec478fbaece24a803556a81#eaa2e02ca7a98c421ec478fbaece24a803556a81"
+source = "git+https://github.com/agentux-os/agentux-protocol?rev=e42e347168c2c2bf8e0bf6771f3c21c6e5691583#e42e347168c2c2bf8e0bf6771f3c21c6e5691583"
 dependencies = [
  "aws-lc-rs",
  "base64 0.22.1",
@@ -3685,7 +3685,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.61.2",
