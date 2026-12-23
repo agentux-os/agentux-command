@@ -10,6 +10,7 @@ use agentux_command::definitions::{self, Actor, Store as _};
 use agentux_command::missions::{
     self, Control, Engine, Input, NodeError, Nodes, Placement, Requirements,
 };
+use agentux_command::nodes::Slot;
 use agentux_command::office::{self, OfficeRepository};
 use agentux_command::server::Handler;
 use async_trait::async_trait;
@@ -102,14 +103,15 @@ impl Nodes for Scripted {
         Ok(Placement {
             node_id: "node-1".into(),
             reason: "least busy eligible node".into(),
+            slot: Slot::default(),
         })
     }
 
-    fn suits(&self, _: &str, _: &str, requirements: &Requirements) -> Result<(), String> {
+    fn suits(&self, _: &str, _: &str, requirements: &Requirements) -> Result<Slot, String> {
         self.requirements.lock().unwrap().push(requirements.clone());
         match self.unmet.lock().unwrap().clone() {
             Some(why) => Err(why),
-            None => Ok(()),
+            None => Ok(Slot::default()),
         }
     }
 
@@ -1411,4 +1413,103 @@ async fn ephemeral_node_revoke_evicts_and_archives_until_include_archived() {
             .iter()
             .any(|n| n["nodeId"] == "auto-1")
     );
+}
+
+/// Connects node `id`, which reported `max` as its limit and no runs, and
+/// takes every run it is sent.
+async fn connect_limited(app: &axum::Router, address: &str, id: &str, max: i64) {
+    let now = Utc::now().to_rfc3339();
+    let mut greeting = hello("acme", id);
+    greeting["params"]["occurredAt"] = json!(now);
+    call(app, "POST", "/v1/protocol/messages", "", Some(greeting)).await;
+    let beat = json!({"jsonrpc": "2.0", "method": "node.heartbeat", "params": common::params("acme", id, json!({
+        "status": "ready", "occurredAt": now,
+        "capacity": {"activeRuns": 0, "waitingForHuman": 0, "maxActiveRuns": max},
+    }))});
+    let (status, body) = call(app, "POST", "/v1/protocol/messages", "", Some(beat)).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let (mut sink, mut stream) = dial(address, id).await.split();
+    let node = id.to_string();
+    tokio::spawn(async move {
+        let mut runs = 0;
+        while let Some(Ok(tungstenite::Message::Text(text))) = stream.next().await {
+            let request: Value = serde_json::from_str(&text).unwrap();
+            runs += 1;
+            let answer = json!({"jsonrpc": "2.0", "id": request["id"], "result": {"id": format!("{node}-run-{runs}"), "status": "running"}});
+            let _ = sink
+                .send(tungstenite::Message::Text(answer.to_string().into()))
+                .await;
+        }
+    });
+    for _ in 0..200 {
+        let (_, nodes) = call(app, "GET", "/v1/nodes", "demo-observer", None).await;
+        let connected = |n: &Value| n["nodeId"] == id && n["connected"] == true;
+        if nodes.as_array().unwrap().iter().any(connected) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("{id} did not connect");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_burst_of_runs_spreads_over_the_nodes_and_stays_within_their_limits() {
+    let app = Handler::new().router();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    tokio::spawn(axum::serve(listener, app.clone()).into_future());
+    let definitions = "/v1/organizations/acme/definitions";
+    call(
+        &app,
+        "POST",
+        definitions,
+        "demo-leader",
+        Some(definition("acme")),
+    )
+    .await;
+    let publish = format!("{definitions}/1/publish");
+    call(&app, "POST", &publish, "demo-leader", None).await;
+    connect_limited(&app, &address, "node-1", 2).await;
+    connect_limited(&app, &address, "node-2", 2).await;
+
+    let start = |node: &str| {
+        let body = json!({"missionId": "ship", "repository": "https://github.com/acme/app", "prompt": "Ship it", "nodeId": node});
+        let app = app.clone();
+        async move {
+            let path = "/v1/organizations/acme/runs";
+            let (status, run) = call(&app, "POST", path, "demo-leader", Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED, "{run}");
+            run
+        }
+    };
+    // Six at once for four places, with no heartbeat in between.
+    let runs = futures_util::future::join_all((0..6).map(|_| start(""))).await;
+    let on = |node: &str| {
+        runs.iter()
+            .filter(|r| r["steps"]["implement"]["nodeId"] == node)
+            .count()
+    };
+    assert_eq!((on("node-1"), on("node-2")), (2, 2), "{runs:?}");
+    let waiting: Vec<&Value> = runs.iter().filter(|r| r["status"] == "waiting").collect();
+    assert_eq!(waiting.len(), 2);
+    for run in waiting {
+        assert_eq!(run["waitingReason"], "capacity");
+        let error = run["error"].as_str().unwrap();
+        assert!(error.contains("at capacity (2/2 active runs)"), "{error}");
+    }
+    let picked = start("node-1").await;
+    assert_eq!(
+        picked["status"], "waiting",
+        "a chosen node has its limit too"
+    );
+
+    // One ends: its place is free without waiting for a heartbeat.
+    let done = json!({"jsonrpc": "2.0", "method": "run.completed", "params": common::params("acme", "node-2", json!({
+        "eventId": "node-2-1", "sequence": 1, "runId": "node-2-run-1", "state": "done",
+        "occurredAt": Utc::now().to_rfc3339(),
+    }))});
+    let (status, _) = call(&app, "POST", "/v1/protocol/messages", "", Some(done)).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let next = start("").await;
+    assert_eq!(next["steps"]["implement"]["nodeId"], "node-2", "{next}");
 }

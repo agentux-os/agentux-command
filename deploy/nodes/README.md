@@ -82,7 +82,7 @@ Do **not** use `--scale agentux-node=N` with a shared token or volume — enroll
 - Keep `agents.isolation: required` and `catalog.apply: confirm` in `node-policy.yaml`; `isolation.agents.mode: none` is prohibited in persistent multi-run containers.
 - Never mount the host Podman/Docker socket or pass `--privileged`, `seccomp=unconfined`, or `label=disable`.
 - Use a **combined** CA bundle (public roots + org CA) via `SSL_CERT_FILE` for non-root containers.
-- Set `AGENTUX_NODE_KIND=autonomous_container` and `AGENTUX_NODE_MAX_ACTIVE_RUNS` (default `2`) so Command enforces per-node concurrency caps and supports `node_requirements.node_kind` in hybrid fleets.
+- Set `AGENTUX_NODE_KIND=autonomous_container` and `AGENTUX_NODE_MAX_ACTIVE_RUNS` (default `2`) so Command keeps the missions it places on a node within its limit and supports `node_requirements.node_kind` in hybrid fleets. Runs started on the node itself, or with a direct `run.start` command, count but are not held back.
 - Restrict allowed git remotes with `repository_allowlist` in `node-policy.yaml`.
 - Command rate-limits unauthenticated `POST /v1/enroll` per IP (default `30/min`, configurable via `AGENTUX_COMMAND_ENROLL_RATE_LIMIT_PER_MINUTE`).
 - For multi-organization deployments, create one network per organization (`agentux-nodes-<org>.network`) and never reuse a persistent volume across organizations without wiping it.

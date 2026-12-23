@@ -5285,20 +5285,23 @@ impl missions::Nodes for NodesVia<'_> {
         organization_id: &str,
         requirements: &missions::Requirements,
     ) -> Result<missions::Placement, String> {
-        let connected: Vec<nodes::Node> = self
-            .0
-            .registry
-            .list()
-            .into_iter()
-            .filter(|n| n.organization_id == organization_id && n.presence == "online")
-            .filter(|n| self.0.hub.connected(&n.id))
-            .collect();
-        nodes::place_for(
-            connected,
-            &requirements.harnesses,
-            requirements.node_kind.as_deref(),
-        )
-        .map(|(node_id, reason)| missions::Placement { node_id, reason })
+        let (node_id, reason, slot) = self.0.registry.reserve(|nodes| {
+            let connected = nodes
+                .into_iter()
+                .filter(|n| n.organization_id == organization_id && n.presence == "online")
+                .filter(|n| self.0.hub.connected(&n.id))
+                .collect();
+            nodes::place_for(
+                connected,
+                &requirements.harnesses,
+                requirements.node_kind.as_deref(),
+            )
+        })?;
+        Ok(missions::Placement {
+            node_id,
+            reason,
+            slot,
+        })
     }
 
     fn suits(
@@ -5306,17 +5309,29 @@ impl missions::Nodes for NodesVia<'_> {
         organization_id: &str,
         node_id: &str,
         requirements: &missions::Requirements,
-    ) -> Result<(), String> {
-        let node = self
-            .0
-            .registry
-            .get(node_id)
-            .filter(|node| node.organization_id == organization_id)
-            .ok_or_else(|| "is not available in the run organization".to_string())?;
-        match node.unmet_for(&requirements.harnesses, requirements.node_kind.as_deref()) {
-            Some(why) => Err(why),
-            None => Ok(()),
+    ) -> Result<nodes::Slot, String> {
+        let (_, (), slot) = self.0.registry.reserve(|nodes| {
+            let node = nodes
+                .into_iter()
+                .find(|node| node.id == node_id && node.organization_id == organization_id)
+                .ok_or_else(|| "is not available in the run organization".to_string())?;
+            match node.unmet_for(&requirements.harnesses, requirements.node_kind.as_deref()) {
+                Some(why) => Err(why),
+                None => Ok((node.id, ())),
+            }
+        })?;
+        Ok(slot)
+    }
+
+    fn occupy(&self, node_id: &str) -> nodes::Slot {
+        if !self.0.hub.connected(node_id) {
+            return nodes::Slot::default();
         }
+        self.0
+            .registry
+            .reserve(|_| Ok((node_id.to_string(), ())))
+            .map(|(_, (), slot)| slot)
+            .unwrap_or_default()
     }
 
     async fn command(

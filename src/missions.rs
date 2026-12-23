@@ -28,6 +28,7 @@ use serde_json::{Map, Value, json};
 
 use crate::definitions::{self, Actor};
 use crate::delegation::{self, CallError, Peer, Peers};
+use crate::nodes::Slot;
 use crate::office::{self, OfficeRepository};
 
 /// How often a waiting agent step asks its node, when no event came.
@@ -485,11 +486,12 @@ impl Requirements {
     }
 }
 
-/// The node placement chose and why.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The node placement chose and why, with the run's place on it.
+#[derive(Debug)]
 pub struct Placement {
     pub node_id: String,
     pub reason: String,
+    pub slot: Slot,
 }
 
 /// The nodes the engine talks to: the server's command channel.
@@ -507,14 +509,19 @@ pub trait Nodes: Send + Sync {
         requirements: &Requirements,
     ) -> Result<Placement, String>;
     /// Whether an operator-selected node meets `requirements` as it last
-    /// reported; why not otherwise. Connection state is not checked here:
-    /// a pinned node that is offline is waited for.
+    /// reported, taking a place for the run on it; why not otherwise.
+    /// Connection state is not checked here: a pinned node that is offline is
+    /// waited for.
     fn suits(
         &self,
         organization_id: &str,
         node_id: &str,
         requirements: &Requirements,
-    ) -> Result<(), String>;
+    ) -> Result<Slot, String>;
+    /// A place for a run that may already be on the node, whatever its limit.
+    fn occupy(&self, _node_id: &str) -> Slot {
+        Slot::default()
+    }
     /// Sends a command (its `params` carry `commandId`); the node's result.
     async fn command(
         &self,
@@ -906,9 +913,13 @@ impl Engine {
             run.steps.insert(run.step.clone(), state);
             return self.commit(run, "mission.run.step_failed", None).await;
         }
-        let (node, placement) = if !state.node_id.is_empty() && !first_dispatch {
+        let (node, placement, mut slot) = if !state.node_id.is_empty() && !first_dispatch {
             // The same command goes again to the node it was sent to.
-            (state.node_id.clone(), state.placement.clone())
+            (
+                state.node_id.clone(),
+                state.placement.clone(),
+                nodes.occupy(&state.node_id),
+            )
         } else {
             let requirements = Requirements::of(document, &run.mission_id);
             if !run.input.node_id.is_empty() {
@@ -916,20 +927,23 @@ impl Engine {
                 if !nodes.belongs_to(&run.organization_id, &node) {
                     return self.fail_node_scope(run, state).await;
                 }
-                if let Err(why) = nodes.suits(&run.organization_id, &node, &requirements) {
-                    return self
-                        .wait_for_node(
-                            run,
-                            &format!("the selected node {why}"),
-                            WAIT_NODE_UNAVAILABLE,
-                            None,
-                        )
-                        .await;
-                }
-                (node, "selected by the operator".to_string())
+                let slot = match nodes.suits(&run.organization_id, &node, &requirements) {
+                    Ok(slot) => slot,
+                    Err(why) => {
+                        return self
+                            .wait_for_node(
+                                run,
+                                &format!("the selected node {why}"),
+                                WAIT_NODE_UNAVAILABLE,
+                                None,
+                            )
+                            .await;
+                    }
+                };
+                (node, "selected by the operator".to_string(), slot)
             } else {
                 match nodes.place(&run.organization_id, &requirements) {
-                    Ok(placement) => (placement.node_id, placement.reason),
+                    Ok(placement) => (placement.node_id, placement.reason, placement.slot),
                     Err(why) => {
                         return self
                             .wait_for_node(run, &why, WAIT_CAPACITY, Some(requirements))
@@ -987,6 +1001,7 @@ impl Engine {
         ] {
             params.insert(key.into(), Value::String(value));
         }
+        slot.sending();
         match nodes
             .command(&run.organization_id, &node, "run.start", params)
             .await
@@ -995,6 +1010,7 @@ impl Engine {
                 state.status = "waiting".into();
                 state.node_id = node;
                 state.node_run_id = node_run_id(&result);
+                slot.taken(&state.node_run_id);
                 run.steps.insert(run.step.clone(), state);
                 run.status = RUNNING.into();
                 run.error = String::new();
@@ -1006,6 +1022,7 @@ impl Engine {
                     .await
             }
             Err(NodeError::Held(why)) => {
+                slot.release();
                 state.status = "held".into();
                 state.node_id = node.clone();
                 run.steps.insert(run.step.clone(), state);
@@ -1018,6 +1035,7 @@ impl Engine {
                 self.commit(run, "mission.run.held", None).await
             }
             Err(NodeError::Refused(why)) => {
+                slot.release();
                 state.status = "failed".into();
                 state.error = format!("node {node} refused the step: {why}");
                 state.finished_at = Some(now);

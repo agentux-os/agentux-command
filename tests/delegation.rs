@@ -28,7 +28,12 @@ impl Nodes for NoNodes {
     fn place(&self, _: &str, _: &Requirements) -> Result<Placement, String> {
         Err("no nodes".into())
     }
-    fn suits(&self, _: &str, _: &str, _: &Requirements) -> Result<(), String> {
+    fn suits(
+        &self,
+        _: &str,
+        _: &str,
+        _: &Requirements,
+    ) -> Result<agentux_command::nodes::Slot, String> {
         Err("no nodes".into())
     }
     async fn command(

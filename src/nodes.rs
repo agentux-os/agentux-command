@@ -4,7 +4,9 @@
 //! still knows its nodes, their agents, runs and approvals.
 
 use std::collections::{BTreeMap, HashMap};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -90,6 +92,83 @@ pub struct Node {
     /// heard from (set when listed).
     #[serde(skip_deserializing)]
     pub presence: String,
+    /// Runs sent to the node that its reported capacity doesn't count yet.
+    #[serde(skip)]
+    pub slots: Vec<Taken>,
+}
+
+/// A place taken on a node by a run Command sends it, until the node counts
+/// that run itself.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Taken {
+    id: u64,
+    /// The node's id of the run, once it answered.
+    run_id: String,
+    /// When the node answered, or Command stopped waiting for it.
+    answered: Option<Instant>,
+}
+
+/// A heartbeat this soon after the node took a run may have been made
+/// before: the run keeps its place until the next one.
+const HEARTBEAT_MAY_MISS: Duration = Duration::from_secs(2);
+
+/// Holds a place on a node ([`Registry::reserve`]). Dropped before
+/// [`Slot::sending`], it gives the place back; after, the node may have the
+/// run, so the place stays until a later heartbeat.
+#[derive(Debug, Default)]
+pub struct Slot {
+    nodes: Option<Arc<Mutex<HashMap<String, Node>>>>,
+    node_id: String,
+    id: u64,
+    sending: bool,
+}
+
+impl Slot {
+    /// The run is about to be sent.
+    pub fn sending(&mut self) {
+        self.sending = true;
+    }
+
+    /// The node took the run, as its run `run_id`.
+    pub fn taken(mut self, run_id: &str) {
+        self.settle(Some(run_id));
+    }
+
+    /// The node didn't take the run.
+    pub fn release(mut self) {
+        self.sending = false;
+    }
+
+    fn settle(&mut self, run_id: Option<&str>) {
+        let Some(nodes) = self.nodes.take() else {
+            return;
+        };
+        let mut nodes = nodes.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(node) = nodes.get_mut(&self.node_id) else {
+            return;
+        };
+        let over = run_id.is_some_and(|run| node.runs.get(run).is_some_and(ended));
+        if over || !self.sending {
+            node.slots.retain(|slot| slot.id != self.id);
+        } else if let Some(slot) = node.slots.iter_mut().find(|slot| slot.id == self.id) {
+            slot.run_id = run_id.unwrap_or_default().into();
+            slot.answered = Some(Instant::now());
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.settle(None);
+    }
+}
+
+/// Whether a run, as its node's latest event has it, is over.
+fn ended(run: &Value) -> bool {
+    matches!(
+        run.get("state").and_then(Value::as_str),
+        Some("done" | "failed" | "cancelled")
+    )
 }
 
 /// How far a node's clock may be behind Command's: a signed command's
@@ -179,12 +258,14 @@ pub fn place_for(
 
 impl Node {
     /// Runs the node last reported as active (`capacity.activeRuns` in its
-    /// heartbeat); 0 when it has not said.
+    /// heartbeat; 0 when it has not said), and those sent to it since.
     pub fn active_runs(&self) -> i64 {
-        self.capacity
+        let reported = self
+            .capacity
             .as_ref()
             .and_then(|capacity| capacity["activeRuns"].as_i64())
-            .unwrap_or(0)
+            .unwrap_or(0);
+        reported + self.slots.len() as i64
     }
 
     /// Maximum concurrent active runs the node last advertised
@@ -282,7 +363,8 @@ const MAX_RUNS: usize = 200;
 
 #[derive(Default)]
 pub struct Registry {
-    nodes: Mutex<HashMap<String, Node>>,
+    nodes: Arc<Mutex<HashMap<String, Node>>>,
+    next_slot: AtomicU64,
     /// Where changed nodes go to be stored, when they are.
     store: Mutex<Option<mpsc::UnboundedSender<PersistRequest>>>,
 }
@@ -337,6 +419,11 @@ impl Registry {
             node.harnesses = known.harnesses.clone();
             node.limits = known.limits.clone();
             node.runs = known.runs.clone();
+            node.slots = known.slots.clone();
+            // Its limit still holds until its next heartbeat.
+            if node.capacity.is_none() {
+                node.capacity = known.capacity.clone();
+            }
             node.pending_approvals = known.pending_approvals.clone();
             node.last_sequence = known.last_sequence;
             node.command_trust = known.command_trust.clone();
@@ -479,6 +566,10 @@ impl Registry {
             return;
         };
         node.status = status.into();
+        node.slots.retain(|slot| {
+            slot.answered
+                .is_none_or(|at| at.elapsed() < HEARTBEAT_MAY_MISS)
+        });
         if capacity.is_some() {
             node.capacity = capacity;
         }
@@ -553,10 +644,38 @@ impl Registry {
         self.lock().get(id).cloned()
     }
 
+    /// Takes a place for a run on the node `choose` picks among all, as one
+    /// operation: two runs can't take the same last place.
+    pub fn reserve<T>(
+        &self,
+        choose: impl FnOnce(Vec<Node>) -> Result<(String, T), String>,
+    ) -> Result<(String, T, Slot), String> {
+        let mut nodes = self.lock();
+        let (node_id, chosen) = choose(Self::listed(&nodes))?;
+        let id = self.next_slot.fetch_add(1, Ordering::Relaxed);
+        if let Some(node) = nodes.get_mut(&node_id) {
+            node.slots.push(Taken {
+                id,
+                ..Taken::default()
+            });
+        }
+        let slot = Slot {
+            nodes: Some(self.nodes.clone()),
+            node_id: node_id.clone(),
+            id,
+            sending: false,
+        };
+        Ok((node_id, chosen, slot))
+    }
+
     /// Every node, by id, with its presence now.
     pub fn list(&self) -> Vec<Node> {
+        Self::listed(&self.lock())
+    }
+
+    fn listed(nodes: &HashMap<String, Node>) -> Vec<Node> {
         let now = Utc::now();
-        let mut list: Vec<Node> = self.lock().values().cloned().collect();
+        let mut list: Vec<Node> = nodes.values().cloned().collect();
         for node in &mut list {
             node.presence = node.presence_at(now).to_string();
         }
@@ -695,9 +814,14 @@ fn apply_to_node(node: &mut Node, event: Event) -> bool {
             }
             if let Some(capacity) = params
                 .pointer("/node/capacity")
-                .filter(|c| c.as_object().is_some_and(|m| !m.is_empty()))
+                .and_then(Value::as_object)
+                .filter(|c| !c.is_empty())
             {
-                node.capacity = Some(capacity.clone());
+                // It may name the limit alone: the count stays.
+                match node.capacity.as_mut().and_then(Value::as_object_mut) {
+                    Some(known) => known.extend(capacity.clone()),
+                    None => node.capacity = Some(Value::Object(capacity.clone())),
+                }
             }
         }
         "harness.status" => node.harnesses = event.harnesses,
@@ -710,6 +834,9 @@ fn apply_to_node(node: &mut Node, event: Event) -> bool {
         "run.accepted" | "run.started" | "run.updated" | "run.completed" | "run.failed"
             if !event.run_id.is_empty() =>
         {
+            if matches!(event.method.as_str(), "run.completed" | "run.failed") || ended(&params) {
+                node.slots.retain(|slot| slot.run_id != event.run_id);
+            }
             node.runs.insert(event.run_id.clone(), params);
             if node.runs.len() > MAX_RUNS {
                 trim_runs(&mut node.runs);
@@ -729,12 +856,7 @@ fn apply_to_node(node: &mut Node, event: Event) -> bool {
 fn trim_runs(runs: &mut BTreeMap<String, Value>) {
     let mut done: Vec<(String, String)> = runs
         .iter()
-        .filter(|(_, run)| {
-            matches!(
-                run.get("state").and_then(Value::as_str),
-                Some("done" | "failed" | "cancelled")
-            )
-        })
+        .filter(|(_, run)| ended(run))
         .map(|(id, run)| {
             let started = run.get("startedAt").and_then(Value::as_str).unwrap_or("");
             (id.clone(), started.to_string())
@@ -1302,5 +1424,131 @@ mod tests {
         assert_eq!(removed.map(|n| n.id), Some("eph-1".into()));
         assert!(registry.get("eph-1").is_none());
         assert!(registry.remove("eph-1").is_none());
+    }
+
+    /// A node that reported `active` runs of at most `max`.
+    fn limited(active: i64, max: i64) -> Registry {
+        let registry = Registry::new();
+        registry.hello(Node {
+            id: "n1".into(),
+            organization_id: "acme".into(),
+            ..Node::default()
+        });
+        beat(&registry, active, max);
+        registry
+    }
+
+    fn beat(registry: &Registry, active: i64, max: i64) {
+        let capacity = json!({"activeRuns": active, "maxActiveRuns": max});
+        registry.heartbeat_with("n1", "ready", Some(capacity), "");
+    }
+
+    fn reserve(registry: &Registry) -> Result<Slot, String> {
+        registry
+            .reserve(|nodes| place(nodes, &[]))
+            .map(|(_, _, slot)| slot)
+    }
+
+    fn active(registry: &Registry) -> i64 {
+        registry.get("n1").unwrap().active_runs()
+    }
+
+    /// As if the node had answered long enough ago for a heartbeat to count
+    /// the run.
+    fn age_slots(registry: &Registry) {
+        for slot in &mut registry.lock().get_mut("n1").unwrap().slots {
+            slot.answered = slot.answered.map(|at| at - HEARTBEAT_MAY_MISS);
+        }
+    }
+
+    #[test]
+    fn runs_sent_since_the_last_heartbeat_count_toward_the_limit() {
+        let registry = limited(1, 3);
+        let mut first = reserve(&registry).unwrap();
+        let second = reserve(&registry).unwrap();
+        let full = reserve(&registry).unwrap_err();
+        assert!(full.contains("at capacity (3/3 active runs)"), "{full}");
+
+        // Never sent: its place is free again.
+        drop(second);
+        assert_eq!(active(&registry), 2);
+
+        // Taken: a heartbeat right after may not count it yet, a later one
+        // does.
+        first.sending();
+        first.taken("r1");
+        beat(&registry, 1, 3);
+        assert_eq!(active(&registry), 2);
+        age_slots(&registry);
+        beat(&registry, 2, 3);
+        assert_eq!(active(&registry), 2, "not counted twice");
+    }
+
+    #[test]
+    fn a_place_is_kept_while_the_node_may_have_the_run() {
+        let registry = limited(0, 2);
+        // Refused, or held for someone there: the node has no run.
+        let mut slot = reserve(&registry).unwrap();
+        slot.sending();
+        slot.release();
+        assert_eq!(active(&registry), 0);
+
+        // No answer, or the request that sent it went away.
+        let mut slot = reserve(&registry).unwrap();
+        slot.sending();
+        beat(&registry, 0, 2);
+        drop(slot);
+        assert_eq!(active(&registry), 1);
+        age_slots(&registry);
+        beat(&registry, 0, 2);
+        assert_eq!(active(&registry), 0);
+    }
+
+    #[test]
+    fn a_run_that_ends_gives_its_place_back_before_the_next_heartbeat() {
+        let registry = limited(0, 1);
+        let end = |run: &str, sequence: i64| {
+            registry.apply(Event {
+                node_id: "n1".into(),
+                organization_id: "acme".into(),
+                method: "run.completed".into(),
+                run_id: run.into(),
+                sequence,
+                state: "done".into(),
+                params: Some(json!({"runId": run, "state": "done"})),
+                ..Event::default()
+            })
+        };
+        let mut slot = reserve(&registry).unwrap();
+        slot.sending();
+        slot.taken("r1");
+        assert!(reserve(&registry).is_err());
+        assert!(end("r1", 1));
+        // The event may even come before the answer.
+        let mut slot = reserve(&registry).unwrap();
+        slot.sending();
+        assert!(end("r2", 2));
+        slot.taken("r2");
+        assert_eq!(active(&registry), 0);
+    }
+
+    #[test]
+    fn reconnecting_or_changing_status_keeps_the_limit_and_the_count() {
+        let registry = limited(2, 2);
+        registry.hello(Node {
+            id: "n1".into(),
+            organization_id: "acme".into(),
+            ..Node::default()
+        });
+        assert!(reserve(&registry).is_err(), "after node.hello");
+        registry.apply(Event {
+            node_id: "n1".into(),
+            organization_id: "acme".into(),
+            method: "node.status_changed".into(),
+            sequence: 1,
+            params: Some(json!({"node": {"status": "ready", "capacity": {"maxActiveRuns": 2}}})),
+            ..Event::default()
+        });
+        assert!(reserve(&registry).is_err(), "after node.status_changed");
     }
 }
