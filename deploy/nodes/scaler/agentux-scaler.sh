@@ -75,6 +75,8 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROVISION_SCRIPT="${SCALER_PROVISION_SCRIPT:-${SCRIPT_DIR}/../provision-node.sh}"
 DOCKER_NETWORK="${SCALER_DOCKER_NETWORK:-agentux-nodes}"
 DOCKER_POLICY_FILE="${SCALER_POLICY_FILE:-/var/lib/agentux/nodes/node-policy.yaml}"
+DOCKER_SECCOMP_PROFILE="${SCALER_DOCKER_SECCOMP_PROFILE:-}"
+START_TIMEOUT_SECONDS="${SCALER_START_TIMEOUT_SECONDS:-30}"
 
 [[ -n "$COMMAND_URL" ]] || die "SCALER_COMMAND_URL is required"
 COMMAND_URL="${COMMAND_URL%/}"
@@ -95,11 +97,12 @@ case "$DRIVER" in
 esac
 [[ "$DRIVER" == "dry-run" ]] && dry_run=1
 
-for num in "$MIN_NODES" "$MAX_NODES" "$MAX_SCALE_UP_STEP" "$POLL_INTERVAL" "$COOLDOWN_SECONDS" "$SCALE_DOWN_IDLE_SECONDS"; do
+for num in "$MIN_NODES" "$MAX_NODES" "$MAX_SCALE_UP_STEP" "$POLL_INTERVAL" "$COOLDOWN_SECONDS" "$SCALE_DOWN_IDLE_SECONDS" "$START_TIMEOUT_SECONDS"; do
     [[ "$num" =~ ^[0-9]+$ ]] || die "numeric configuration value expected, got: $num"
 done
 ((MAX_NODES >= MIN_NODES)) || die "SCALER_MAX_NODES must be >= SCALER_MIN_NODES"
 ((MAX_SCALE_UP_STEP >= 1)) || die "SCALER_MAX_SCALE_UP_STEP must be >= 1"
+((START_TIMEOUT_SECONDS >= 1)) || die "SCALER_START_TIMEOUT_SECONDS must be >= 1"
 
 command -v jq >/dev/null 2>&1 || die "jq is required"
 command -v curl >/dev/null 2>&1 || die "curl is required"
@@ -150,6 +153,51 @@ mark_scaled() {
     date +%s > "$last_scale_file"
 }
 
+docker_is_podman() {
+    local version
+    version="$(docker --version 2>/dev/null || true)"
+    grep -qi podman <<<"$version"
+}
+
+cleanup_docker_node() {
+    local name="$1"
+    local tok_file="${2:-}"
+    local secret_name="${3:-}"
+    docker stop -t 10 "agentux-node-${name}" >/dev/null 2>&1 || true
+    docker rm -f "agentux-node-${name}" >/dev/null 2>&1 || true
+    docker volume rm -f "agentux-node-${name}" >/dev/null 2>&1 || true
+    if [[ -n "$tok_file" ]]; then
+        rm -f "$tok_file"
+    fi
+    if [[ -n "$secret_name" ]]; then
+        docker secret rm "$secret_name" >/dev/null 2>&1 || true
+    fi
+}
+
+wait_docker_node_online() {
+    local name="$1"
+    local deadline=$(( $(date +%s) + START_TIMEOUT_SECONDS ))
+    local running queue
+    while true; do
+        running="$(docker inspect -f '{{.State.Running}}' "agentux-node-${name}" 2>/dev/null || echo false)"
+        if [[ "$running" != "true" ]]; then
+            log "error: docker container agentux-node-${name} exited before coming online"
+            docker logs --tail 20 "agentux-node-${name}" >&2 2>&1 || true
+            return 1
+        fi
+        if queue="$(api_get "/v1/organizations/${ORG_ID}/capacity-queue" 2>/dev/null)"; then
+            if printf '%s' "$queue" | jq -e --arg id "$name" 'any(.autonomousNodes[]?; .nodeId == $id and .status == "online")' >/dev/null 2>&1; then
+                return 0
+            fi
+        fi
+        if (( $(date +%s) >= deadline )); then
+            log "error: timed out after ${START_TIMEOUT_SECONDS}s waiting for docker node ${name} to come online"
+            return 1
+        fi
+        sleep 1
+    done
+}
+
 scale_up_one() {
     local name="$1"
     if ((dry_run == 1)); then
@@ -176,14 +224,10 @@ scale_up_one() {
             ;;
         docker)
             [[ -n "$IMAGE_REF" ]] || die "SCALER_NODE_IMAGE is required for docker driver"
-            local payload token tok_file
+            local payload token tok_file="" secret_name=""
             payload="$(jq -n --arg org "$ORG_ID" --arg name "$name" \
                 '{organizationId: $org, nodeName: $name, count: 1, tokenVersion: 2, ttlMinutes: 10, requireApproval: false, ephemeral: true}')"
             token="$(api_post /v1/enrollment-tokens "$payload" | jq -er '(.tokens[0].token // .tokens[0] // .token) | select(type == "string" and length > 0)')"
-            tok_file="$(mktemp "${STATE_DIR}/tok.${name}.XXXXXX")"
-            chmod 0400 "$tok_file"
-            printf '%s\n' "$token" > "$tok_file"
-            unset token
             local -a dargs=(
                 run -d --name "agentux-node-${name}"
                 --network "$DOCKER_NETWORK"
@@ -191,23 +235,60 @@ scale_up_one() {
                 --read-only
                 --cap-drop ALL
                 --security-opt no-new-privileges:true
+                --device /dev/net/tun
                 --tmpfs "/tmp:rw,nosuid,nodev"
                 --tmpfs "/var/tmp:rw,nosuid,nodev"
                 --tmpfs "/run:rw,nosuid,nodev"
+                -v "agentux-node-${name}:/var/lib/agentux-node"
                 -e "AGENTUX_NODE_ID=${name}"
                 -e "AGENTUX_COMMAND_URL=${COMMAND_URL}"
                 -e "AGENTUX_NODE_DRAIN_UNTIL_IDLE=1"
                 -e "AGENTUX_NODE_TOKEN_FILE=/run/secrets/agentux-node-enrollment-token"
-                -v "${tok_file}:/run/secrets/agentux-node-enrollment-token:ro"
                 -v "${DOCKER_POLICY_FILE}:/etc/agentux/node-policy.yaml:ro"
             )
+            if docker_is_podman; then
+                secret_name="agentux-node-${name}-enrollment-token"
+                printf '%s\n' "$token" | docker secret create "$secret_name" - >/dev/null
+                unset token
+                dargs+=(
+                    --security-opt "unmask=/proc/*"
+                    --secret "${secret_name},target=/run/secrets/agentux-node-enrollment-token,uid=10002,gid=10002,mode=0400"
+                )
+            else
+                tok_file="$(mktemp "${STATE_DIR}/tok.${name}.XXXXXX")"
+                chmod 0400 "$tok_file"
+                printf '%s\n' "$token" > "$tok_file"
+                unset token
+                if ! chown 10002:10002 "$tok_file"; then
+                    rm -f "$tok_file"
+                    log "error: docker driver needs root to chown the 0400 enrollment token to 10002:10002 (or use Podman)"
+                    return 1
+                fi
+                dargs+=(
+                    --security-opt "systempaths=unconfined"
+                    -v "${tok_file}:/run/secrets/agentux-node-enrollment-token:ro"
+                )
+                if [[ -n "$DOCKER_SECCOMP_PROFILE" ]]; then
+                    dargs+=(--security-opt "seccomp=${DOCKER_SECCOMP_PROFILE}")
+                fi
+            fi
             [[ -n "$TRUST_ANCHOR" ]] && dargs+=(-e "AGENTUX_COMMAND_TRUST_ANCHOR=${TRUST_ANCHOR}")
             if [[ -n "$CA_CERT" ]]; then
                 dargs+=(-v "${CA_CERT}:/run/agentux-ca/ca-bundle.crt:ro" -e "SSL_CERT_FILE=/run/agentux-ca/ca-bundle.crt")
             fi
-            docker "${dargs[@]}" "$IMAGE_REF" >/dev/null
-            rm -f "$tok_file"
-            log "started docker container agentux-node-${name}"
+            if ! docker "${dargs[@]}" "$IMAGE_REF" >/dev/null; then
+                log "error: failed to start docker container agentux-node-${name}"
+                cleanup_docker_node "$name" "$tok_file" "$secret_name"
+                return 1
+            fi
+            if ! wait_docker_node_online "$name"; then
+                cleanup_docker_node "$name" "$tok_file" "$secret_name"
+                api_post "/v1/nodes/${name}/revoke" >/dev/null 2>&1 || true
+                return 1
+            fi
+            [[ -n "$tok_file" ]] && rm -f "$tok_file"
+            [[ -n "$secret_name" ]] && docker secret rm "$secret_name" >/dev/null 2>&1 || true
+            log "started and verified online docker container agentux-node-${name}"
             ;;
     esac
 }
@@ -225,6 +306,10 @@ scale_down_one() {
         docker)
             docker stop -t 120 "agentux-node-${name}" >/dev/null 2>&1 || true
             docker rm -f "agentux-node-${name}" >/dev/null 2>&1 || true
+            docker volume rm -f "agentux-node-${name}" >/dev/null 2>&1 || true
+            if docker_is_podman; then
+                docker secret rm "agentux-node-${name}-enrollment-token" >/dev/null 2>&1 || true
+            fi
             ;;
     esac
     api_post "/v1/nodes/${name}/revoke" >/dev/null || log "warning: revoke failed for $name"
@@ -256,13 +341,21 @@ reconcile() {
         local step=$need
         ((step > room)) && step=$room
         ((step > MAX_SCALE_UP_STEP)) && step=$MAX_SCALE_UP_STEP
-        local i name
+        local i name started=0
         for ((i = 1; i <= step; i++)); do
             name="${PREFIX}-$(date +%s)-${i}"
-            scale_up_one "$name"
+            if scale_up_one "$name"; then
+                started=$((started + 1))
+            else
+                log "aborting remaining scale-up attempts after failure on $name"
+                break
+            fi
         done
-        if ((dry_run == 0)); then
+        if ((started > 0 && dry_run == 0)); then
             mark_scaled
+        fi
+        if ((started == 0 && dry_run == 0)); then
+            return 1
         fi
         return 0
     fi

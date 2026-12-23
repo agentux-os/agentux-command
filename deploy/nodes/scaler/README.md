@@ -12,7 +12,7 @@ Elastic autoscaling controller for ephemeral autonomous `agentux-node` workers, 
 ## Drivers
 
 - `podman-quadlet` (default): provisions and manages `agentux-node@<name>.service` units.
-- `docker`: launches read-only, cap-dropped `uid 10002` containers on `SCALER_DOCKER_NETWORK`.
+- `docker`: launches read-only, cap-dropped `uid 10002` containers on `SCALER_DOCKER_NETWORK` with a per-node volume (`agentux-node-<name>:/var/lib/agentux-node`), `/dev/net/tun`, and sandbox procfs access (`unmask=/proc/*` + `docker secret` `0400` owned by `10002` on Podman-backed shims; `systempaths=unconfined` + `chown 10002:10002` `0400` token file on Docker Engine, with optional `SCALER_DOCKER_SECCOMP_PROFILE`). Waits up to `SCALER_START_TIMEOUT_SECONDS` (default `30`) for the node to report `status == "online"` in `capacity-queue` before deleting the spent enrollment token and counting the start as succeeded; cleans up failed containers, volumes, and secrets on error or scale-down.
 - `dry-run`: logs planned scale-up/scale-down actions without touching containers or tokens.
 
 For Kubernetes/KEDA clusters, scrape `command_mission_runs_waiting{reason="capacity"}` (with a dedicated 32+ byte `AGENTUX_COMMAND_METRICS_TOKEN` over TLS) or poll `GET /v1/organizations/<org>/capacity-queue` from an external KEDA scaler.
