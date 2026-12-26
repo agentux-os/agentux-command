@@ -494,92 +494,6 @@ impl ServiceTokens for PostgresTokens {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn principals_hold_capabilities_per_organization() {
-        let p = Principal::new("p").grant("acme", [ORGANIZATION_READ, NODE_COMMAND]);
-        assert!(p.can("acme", NODE_COMMAND));
-        assert!(!p.can("other", NODE_COMMAND), "only in its organization");
-        assert!(!p.can("acme", NODE_ENROLL));
-        assert_eq!(
-            p.organizations_with(ORGANIZATION_READ),
-            Some(BTreeSet::from(["acme".to_string()]))
-        );
-        let everywhere = Principal::new("demo").grant(ANY_ORGANIZATION, [ORGANIZATION_READ]);
-        assert!(everywhere.can("any", ORGANIZATION_READ));
-        assert_eq!(everywhere.organizations_with(ORGANIZATION_READ), None);
-    }
-
-    #[test]
-    fn token_requests_are_checked() {
-        let request = |caps: &[&str]| TokenRequest {
-            name: "ci".into(),
-            organization_id: "acme".into(),
-            capabilities: caps.iter().map(|c| c.to_string()).collect(),
-            ..TokenRequest::default()
-        };
-        assert!(request(&[NODE_COMMAND]).check().is_ok());
-        assert!(request(&["root"]).check().is_err());
-        assert!(request(&[]).check().is_err());
-        let mut bad_org = request(&[NODE_COMMAND]);
-        bad_org.organization_id = "a b".into();
-        assert!(bad_org.check().is_err());
-        let mut forever = request(&[NODE_COMMAND]);
-        forever.days = Some(0);
-        assert!(forever.check().is_err());
-    }
-
-    #[tokio::test]
-    async fn service_tokens_authenticate_until_revoked_or_expired() {
-        let store = MemoryTokens::default();
-        let now = Utc::now();
-        let issued = store
-            .issue(
-                TokenRequest {
-                    name: "ci".into(),
-                    organization_id: "acme".into(),
-                    capabilities: vec![NODE_COMMAND.into()],
-                    ..TokenRequest::default()
-                },
-                now,
-            )
-            .await
-            .unwrap();
-        assert!(issued.secret.starts_with(SERVICE_TOKEN_PREFIX));
-        let p = store.authenticate(&issued.secret).await.unwrap();
-        assert!(p.can("acme", NODE_COMMAND) && !p.can("acme", NODE_ENROLL));
-        assert!(store.authenticate("auxs1_wrong").await.is_none());
-        assert_eq!(store.list("acme").await.unwrap().len(), 1);
-        assert!(store.list("other").await.unwrap().is_empty());
-        store.revoke(&issued.token.id, now).await.unwrap();
-        assert!(
-            store.authenticate(&issued.secret).await.is_none(),
-            "revoked"
-        );
-
-        let expired = store
-            .issue(
-                TokenRequest {
-                    name: "old".into(),
-                    organization_id: "acme".into(),
-                    capabilities: vec![NODE_COMMAND.into()],
-                    days: Some(1),
-                    ..TokenRequest::default()
-                },
-                now - Duration::days(2),
-            )
-            .await
-            .unwrap();
-        assert!(
-            store.authenticate(&expired.secret).await.is_none(),
-            "expired"
-        );
-    }
-}
-
 /// Signed-in operators' sessions: the session secret (in a cookie) to the
 /// principal its sign-in mapped to. Only hashes are stored.
 #[async_trait]
@@ -691,5 +605,91 @@ impl Sessions for PostgresSessions {
             )
             .await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn principals_hold_capabilities_per_organization() {
+        let p = Principal::new("p").grant("acme", [ORGANIZATION_READ, NODE_COMMAND]);
+        assert!(p.can("acme", NODE_COMMAND));
+        assert!(!p.can("other", NODE_COMMAND), "only in its organization");
+        assert!(!p.can("acme", NODE_ENROLL));
+        assert_eq!(
+            p.organizations_with(ORGANIZATION_READ),
+            Some(BTreeSet::from(["acme".to_string()]))
+        );
+        let everywhere = Principal::new("demo").grant(ANY_ORGANIZATION, [ORGANIZATION_READ]);
+        assert!(everywhere.can("any", ORGANIZATION_READ));
+        assert_eq!(everywhere.organizations_with(ORGANIZATION_READ), None);
+    }
+
+    #[test]
+    fn token_requests_are_checked() {
+        let request = |caps: &[&str]| TokenRequest {
+            name: "ci".into(),
+            organization_id: "acme".into(),
+            capabilities: caps.iter().map(|c| c.to_string()).collect(),
+            ..TokenRequest::default()
+        };
+        assert!(request(&[NODE_COMMAND]).check().is_ok());
+        assert!(request(&["root"]).check().is_err());
+        assert!(request(&[]).check().is_err());
+        let mut bad_org = request(&[NODE_COMMAND]);
+        bad_org.organization_id = "a b".into();
+        assert!(bad_org.check().is_err());
+        let mut forever = request(&[NODE_COMMAND]);
+        forever.days = Some(0);
+        assert!(forever.check().is_err());
+    }
+
+    #[tokio::test]
+    async fn service_tokens_authenticate_until_revoked_or_expired() {
+        let store = MemoryTokens::default();
+        let now = Utc::now();
+        let issued = store
+            .issue(
+                TokenRequest {
+                    name: "ci".into(),
+                    organization_id: "acme".into(),
+                    capabilities: vec![NODE_COMMAND.into()],
+                    ..TokenRequest::default()
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        assert!(issued.secret.starts_with(SERVICE_TOKEN_PREFIX));
+        let p = store.authenticate(&issued.secret).await.unwrap();
+        assert!(p.can("acme", NODE_COMMAND) && !p.can("acme", NODE_ENROLL));
+        assert!(store.authenticate("auxs1_wrong").await.is_none());
+        assert_eq!(store.list("acme").await.unwrap().len(), 1);
+        assert!(store.list("other").await.unwrap().is_empty());
+        store.revoke(&issued.token.id, now).await.unwrap();
+        assert!(
+            store.authenticate(&issued.secret).await.is_none(),
+            "revoked"
+        );
+
+        let expired = store
+            .issue(
+                TokenRequest {
+                    name: "old".into(),
+                    organization_id: "acme".into(),
+                    capabilities: vec![NODE_COMMAND.into()],
+                    days: Some(1),
+                    ..TokenRequest::default()
+                },
+                now - Duration::days(2),
+            )
+            .await
+            .unwrap();
+        assert!(
+            store.authenticate(&expired.secret).await.is_none(),
+            "expired"
+        );
     }
 }

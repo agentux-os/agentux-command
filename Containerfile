@@ -16,8 +16,8 @@ FROM docker.io/library/debian:bookworm-slim
 ARG AGENTUX_OFFICE_VERSION=0.1.1
 ARG AGENTUX_OFFICE_SHA256=b9959e673be48e69e361115e9cb6da3b36e011f171390cc1003e595c8513c23a
 # AgentUX Command console, served at /console/ (agentux-apps release, checked).
-ARG AGENTUX_CONSOLE_VERSION=0.1.8
-ARG AGENTUX_CONSOLE_SHA256=e66c9981fc50ce43dff871ce734749226e29ff6fd30eda54d9f07bd57211eaf0
+ARG AGENTUX_CONSOLE_VERSION=0.1.9
+ARG AGENTUX_CONSOLE_SHA256=240510102b95be584ea746e58b4999a4863f9a04adbc4da640635a15ad0eb5c2
 # curl is the Quadlet's health check (HTTPS when Command serves it, else HTTP).
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
